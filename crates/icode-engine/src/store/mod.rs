@@ -454,6 +454,7 @@ impl SqliteCodeStore {
                     // name-based resolution cannot know the type; excluding test doubles
                     // removes the class of homonym that causes this, without pretending to
                     // do type inference.
+                    &format!(
                     "SELECT c.callee, COUNT(*) AS n FROM calls c \
                      WHERE c.module = ?1 \
                        AND c.callee IN ( \
@@ -462,9 +463,9 @@ impl SqliteCodeStore {
                        AND NOT (c.is_method = 1 AND c.callee IN ( \
                              SELECT name FROM functions \
                              WHERE module = ?1 AND is_test = 0 \
-                               AND instr(qualified_name, '.') = 0 \
-                               AND instr(qualified_name, ':') = 0)) \
-                     GROUP BY c.callee ORDER BY n DESC, c.callee LIMIT ?2",
+                               AND {FREE_FN_SQL})) \
+                     GROUP BY c.callee ORDER BY n DESC, c.callee LIMIT ?2"
+                    ),
                 )
                 .map_err(store_err)?;
             let rows = stmt
@@ -783,8 +784,10 @@ impl SqliteCodeStore {
         // Free functions: the set a method-syntax edge must not be allowed to reach.
         let mut stmt = conn
             .prepare(
-                "SELECT name FROM functions WHERE instr(qualified_name, ':') = 0 \
-                 AND name NOT IN (SELECT name FROM functions WHERE instr(qualified_name, ':') > 0)",
+                &format!(
+                    "SELECT name FROM functions WHERE {FREE_FN_SQL} \
+                     AND name NOT IN (SELECT name FROM functions WHERE {METHOD_FN_SQL})"
+                ),
             )
             .map_err(store_err)?;
         let free: std::collections::HashSet<String> = stmt
@@ -998,18 +1001,7 @@ impl SqliteCodeStore {
         }
 
         // ── calls (same soundness rule as `get_callers`) ──
-        let target_is_free_fn: bool = conn
-            .query_row(
-                "SELECT EXISTS( \
-                   SELECT 1 FROM functions WHERE name = ?1 AND instr(qualified_name, ':') = 0 \
-                 ) AND NOT EXISTS( \
-                   SELECT 1 FROM functions WHERE name = ?1 AND instr(qualified_name, ':') > 0 \
-                 )",
-                rusqlite::params![bare],
-                |r| r.get::<_, i64>(0),
-            )
-            .map_err(store_err)?
-            != 0;
+        let target_is_free_fn = name_is_free_fn(&conn, &bare)?;
         let call_sql = if target_is_free_fn {
             "SELECT path, line, caller FROM calls \
              WHERE (callee = ?1 OR resolved_callee = ?1) AND is_method = 0 ORDER BY path, line"
@@ -1188,8 +1180,10 @@ impl SqliteCodeStore {
         // the set a method-syntax edge must NOT be allowed to point at.
         let mut stmt = conn
             .prepare(
-                "SELECT name FROM functions WHERE instr(qualified_name, ':') = 0 \
-                 AND name NOT IN (SELECT name FROM functions WHERE instr(qualified_name, ':') > 0)",
+                &format!(
+                    "SELECT name FROM functions WHERE {FREE_FN_SQL} \
+                     AND name NOT IN (SELECT name FROM functions WHERE {METHOD_FN_SQL})"
+                ),
             )
             .map_err(store_err)?;
         let free: std::collections::HashSet<String> = stmt
@@ -2246,22 +2240,9 @@ impl CodeReadStore for SqliteCodeStore {
         // free function through a value. Without this, a project that happens to
         // define `fn collect` collects every `.collect()` in the repo as a caller.
         // Measured here before the fix: 133 false callers on `join`, 95 on `collect`,
-        // 38 on `walk`. `is_method` is only set where the grammar is unambiguous
-        // (Rust, PHP), so in Python/Go/JS this predicate is simply never true and the
-        // old recall is preserved.
-        let target_is_free_fn: bool = !qualified_query
-            && conn
-                .query_row(
-                    "SELECT EXISTS( \
-                       SELECT 1 FROM functions WHERE name = ?1 AND instr(qualified_name, ':') = 0 \
-                     ) AND NOT EXISTS( \
-                       SELECT 1 FROM functions WHERE name = ?1 AND instr(qualified_name, ':') > 0 \
-                     )",
-                    rusqlite::params![name],
-                    |r| r.get::<_, i64>(0),
-                )
-                .map_err(store_err)?
-                != 0;
+        // 38 on `walk`. "Free" is decided by `name_is_free_fn` (one rule for every
+        // language: a type-qualified `A::m` / `A.m` definition is a method).
+        let target_is_free_fn = !qualified_query && name_is_free_fn(&conn, name)?;
 
         let sql = if qualified_query {
             // Precise: only edges receiver-resolved to this exact qualified target.
@@ -3192,6 +3173,34 @@ fn map_symbol_hit_fn(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodeHit> {
         snippet: None,
         stale: false,
     })
+}
+
+/// ONE definition of "method vs free function", shared by every soundness rule that
+/// keeps a method call (`x.name()`) from being credited to a free `fn name`.
+///
+/// `functions` has no method flag, so the shape of `qualified_name` decides: the
+/// parsers qualify a method with its type, using `::` (Rust/PHP) or `.` (JS/TS/
+/// Python/Go/Java). Checking only `:` (as 0.5.0 did) classified every JS/Python/Go
+/// method as free, and since `mark_receiver_calls` sets `is_method` on `obj.m()`
+/// in those languages, every call to them was then dropped.
+pub(crate) fn qualified_is_method(qualified_name: &str) -> bool {
+    qualified_name.contains(':') || qualified_name.contains('.')
+}
+
+/// SQL form of [`qualified_is_method`] over `functions.qualified_name`.
+const METHOD_FN_SQL: &str = "(instr(qualified_name, ':') > 0 OR instr(qualified_name, '.') > 0)";
+/// SQL form of NOT [`qualified_is_method`].
+const FREE_FN_SQL: &str = "(instr(qualified_name, ':') = 0 AND instr(qualified_name, '.') = 0)";
+
+/// True when the bare `name` is defined ONLY as a free function — then a method-
+/// syntax call can never target it.
+fn name_is_free_fn(conn: &Connection, name: &str) -> Result<bool> {
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM functions WHERE name = ?1 AND {FREE_FN_SQL}) \
+         AND NOT EXISTS(SELECT 1 FROM functions WHERE name = ?1 AND {METHOD_FN_SQL})"
+    );
+    let v: i64 = conn.query_row(&sql, [name], |r| r.get(0)).map_err(store_err)?;
+    Ok(v != 0)
 }
 
 /// The bare last segment of a possibly-qualified name (`Service::run` → `run`,
