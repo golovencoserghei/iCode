@@ -349,14 +349,15 @@ fn main() -> anyhow::Result<()> {
         host::run();
         return Ok(());
     }
-    // `icode hook pre-tool` bypasses clap too: it runs before EVERY Grep/Bash call,
-    // and Claude Code treats exit 2 (clap's usage-error code) as "block the tool".
-    // A stray or future flag must never cost the agent its grep, so its arguments
-    // are read leniently and it always exits 0.
+    // `icode hook <event>` bypasses clap too. Claude Code runs these on every
+    // session event and reads the exit code: 2 (clap's usage-error code) BLOCKS a
+    // PreToolUse call, and for Stop it means "do not stop" — the agent is sent
+    // back to work, forever, on every turn. A stray or future flag must never do
+    // that, so every hook reads its arguments leniently and always exits 0.
     {
         let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-        if args.len() >= 3 && args[1] == "hook" && args[2] == "pre-tool" {
-            run_hook_pre_tool(pre_tool_cwd_arg(&args[3..]).as_deref());
+        if args.len() >= 3 && args[1] == "hook" && !args[2].to_string_lossy().starts_with('-') {
+            run_hook_lenient(&args[2].to_string_lossy(), &args[3..]);
             std::process::exit(0);
         }
     }
@@ -748,19 +749,45 @@ fn run_hook_pre_tool(cwd: Option<&std::path::Path>) {
 /// Wall-clock budget of `icode hook pre-tool`, in milliseconds.
 const PRE_TOOL_BUDGET_MS: u64 = 140;
 
-/// `--cwd DIR` / `--cwd=DIR` from the pre-tool arguments; anything else ignored.
-fn pre_tool_cwd_arg(args: &[std::ffi::OsString]) -> Option<PathBuf> {
+/// `--<name> VALUE` / `--<name>=VALUE` from a hook's arguments; anything else
+/// (unknown flags, stray words) is ignored. An empty value counts as absent.
+fn hook_flag(args: &[std::ffi::OsString], name: &str) -> Option<std::ffi::OsString> {
+    let flag = format!("--{name}");
+    let eq = format!("--{name}=");
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let s = a.to_string_lossy();
-        if s == "--cwd" {
-            return it.next().map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
+        if s == flag {
+            return it.next().filter(|v| !v.is_empty()).cloned();
         }
-        if let Some(v) = s.strip_prefix("--cwd=") {
-            return (!v.is_empty()).then(|| PathBuf::from(v));
+        if let Some(v) = s.strip_prefix(&eq) {
+            return (!v.is_empty()).then(|| std::ffi::OsString::from(v));
         }
     }
     None
+}
+
+/// Run one hook from raw arguments (see `main`): `--project` / `--cwd` are read
+/// leniently, an unknown event is a silent no-op, and a panic is swallowed with
+/// an empty stderr — the caller exits 0 whatever happens here.
+fn run_hook_lenient(event: &str, args: &[std::ffi::OsString]) {
+    let project = hook_flag(args, "project").map(|p| p.to_string_lossy().into_owned());
+    let cwd = hook_flag(args, "cwd").map(PathBuf::from);
+    let (project, cwd) = (project.as_deref(), cwd.as_deref());
+    if event == "pre-tool" {
+        // Has its own panic silencing and time budget.
+        run_hook_pre_tool(cwd);
+        return;
+    }
+    std::panic::set_hook(Box::new(|_| {}));
+    let _ = std::panic::catch_unwind(|| match event {
+        "session-start" => run_hook_session_start(project, cwd),
+        "precompact" => run_hook_precompact(project, cwd),
+        "stop" => run_hook_stop(project, cwd),
+        "post-tool" => run_hook_post_tool(project, cwd),
+        "config" => run_hook_config(),
+        _ => {}
+    });
 }
 
 /// Where the per-session hint ledgers live: `$ICODE_HOOK_STATE_DIR`, else
@@ -2577,14 +2604,16 @@ fn hook_settings_json() -> String {
     let exe = json_escape(&icode_exe_path());
     // `$CLAUDE_PROJECT_DIR` is expanded by Claude Code's shell when it runs the
     // hook, so the project is the live working directory's basename.
-    let cmd_session = format!("{exe} hook session-start --cwd \\\"$CLAUDE_PROJECT_DIR\\\"");
-    let cmd_precompact = format!("{exe} hook precompact --cwd \\\"$CLAUDE_PROJECT_DIR\\\"");
-    let cmd_stop = format!("{exe} hook stop --cwd \\\"$CLAUDE_PROJECT_DIR\\\"");
-    let cmd_post = format!("{exe} hook post-tool --cwd \\\"$CLAUDE_PROJECT_DIR\\\"");
-    // Fail-open at the SHELL level too: an older icode without `pre-tool` would
-    // exit 2 from its argument parser, and exit 2 from a PreToolUse hook BLOCKS
-    // the tool call — every grep of the session.
-    let cmd_pre = format!("{exe} hook pre-tool --cwd \\\"$CLAUDE_PROJECT_DIR\\\" 2>/dev/null || true");
+    // Fail-open at the SHELL level too, for EVERY hook: an older icode (or one
+    // that does not know a flag) exits 2 from its argument parser, and exit 2
+    // BLOCKS a PreToolUse call and turns Stop into "keep working" — an endless
+    // loop. `2>/dev/null || true` makes any failure a silent exit 0.
+    let tail = "2>/dev/null || true";
+    let cmd_session = format!("{exe} hook session-start --cwd \\\"$CLAUDE_PROJECT_DIR\\\" {tail}");
+    let cmd_precompact = format!("{exe} hook precompact --cwd \\\"$CLAUDE_PROJECT_DIR\\\" {tail}");
+    let cmd_stop = format!("{exe} hook stop --cwd \\\"$CLAUDE_PROJECT_DIR\\\" {tail}");
+    let cmd_post = format!("{exe} hook post-tool --cwd \\\"$CLAUDE_PROJECT_DIR\\\" {tail}");
+    let cmd_pre = format!("{exe} hook pre-tool --cwd \\\"$CLAUDE_PROJECT_DIR\\\" {tail}");
     // PostToolUse is matched to Bash only: the ledger cares about commands that
     // ran, and firing on every file read would be pure overhead.
     format!(

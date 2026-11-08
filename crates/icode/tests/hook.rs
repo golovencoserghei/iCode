@@ -204,6 +204,39 @@ fn hook_config_prints_valid_json_snippet() {
     assert_eq!(opens, closes, "config JSON braces must balance: {s}");
 }
 
+#[test]
+fn every_hook_ignores_unknown_flags_and_exits_0() {
+    let home = tempfile::tempdir().expect("tempdir");
+    for event in ["session-start", "precompact", "stop", "post-tool", "pre-tool", "config", "some-future-event"] {
+        let out = Command::new(icode_bin())
+            .args(["hook", event, "--project", "demo", "--future-flag", "x", "--cwd=/nonexistent", "stray"])
+            .env("HOME", home.path())
+            .env_remove("FLOWCODE_ICODE_HOST")
+            .env("ICODE_EMBED_BACKEND", "none")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("spawn icode hook");
+        assert_eq!(out.status.code(), Some(0), "{event}: exit code, stderr {:?}", String::from_utf8_lossy(&out.stderr));
+        // `config` prints its paste guidance to stderr by design; hooks stay silent.
+        assert!(event == "config" || out.stderr.is_empty(), "{event}: stderr must stay empty: {:?}", String::from_utf8_lossy(&out.stderr));
+        if event == "session-start" {
+            assert_valid_hook_json(&String::from_utf8_lossy(&out.stdout), "SessionStart");
+            assert!(String::from_utf8_lossy(&out.stdout).contains("demo"), "--project read after an unknown flag");
+        }
+    }
+}
+
+#[test]
+fn hook_config_fails_open_for_every_hook() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let (stdout, _) = run_hook(home.path(), &["config"]);
+    let commands: Vec<&str> = stdout.lines().filter(|l| l.contains("\"command\"")).collect();
+    assert_eq!(commands.len(), 5, "{stdout}");
+    for c in commands {
+        assert!(c.contains("2>/dev/null || true"), "every hook must fail open: {c}");
+    }
+}
+
 // ──────────────────────────── hook stop (session_end safety net) ────────────────────────────
 
 /// Run `icode hook stop <args…>` feeding `stdin`; returns (stdout, exit_code).
