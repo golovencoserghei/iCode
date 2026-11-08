@@ -45,7 +45,7 @@ use crate::index::{
     delete_one_file_noting, error_fingerprint, index_one_file_noting, index_path, is_excluded_below, is_in_linked_worktree,
     is_supported_source, reconcile_by_stat,
 };
-use crate::store::SqliteCodeStore;
+use crate::store::{is_busy_error, SqliteCodeStore};
 
 /// Debounce window: collapse a burst of FS events (editor save dance, git
 /// checkout, rename pairs) into one batch before we touch the store.
@@ -129,7 +129,7 @@ pub fn run_daemon(root: &Path, store: SqliteCodeStore) -> Result<()> {
 
     // 2) Initial sync: catch graph edits made while we were down. No embedding —
     //    freshly-changed chunks wait in the pending queue for an on-demand pass.
-    let stats = index_path(&root, &store)?;
+    let stats = initial_sync(&root, &store)?;
     log(&format!(
         "daemon: initial sync — {} reindexed, {} unchanged, {} deleted, {} functions, {} classes, {} chunks ({} errors)",
         stats.files_indexed,
@@ -172,6 +172,8 @@ pub fn run_daemon(root: &Path, store: SqliteCodeStore) -> Result<()> {
         .checked_sub(MIN_RESCAN_GAP)
         .unwrap_or_else(Instant::now);
     let mut next_identity_check = Instant::now() + IDENTITY_CHECK_EVERY;
+    // Work a locked db refused, waiting for its turn (see [`Retry`]).
+    let mut retry = Retry::default();
     while running.load(Ordering::Relaxed) {
         // A daemon whose tree is gone (a deleted worktree, a cleaned-up scratch
         // dir) has nothing left to watch: exit instead of lingering forever.
@@ -192,14 +194,26 @@ pub fn run_daemon(root: &Path, store: SqliteCodeStore) -> Result<()> {
         if rescan_pending && last_rescan.elapsed() >= MIN_RESCAN_GAP {
             rescan_pending = false;
             last_rescan = Instant::now();
-            full_rescan(&root, &store);
+            if !full_rescan(&root, &store) {
+                rescan_pending = true; // the db was locked: try again after the gap
+            }
             last_activity = SystemTime::now();
+        }
+        // Work the db refused earlier (locked by a long VACUUM, an `icode index`)
+        // is retried once its backoff is up.
+        if retry.due(Instant::now()) {
+            let paths = std::mem::take(&mut retry.paths);
+            if process_batch(&root, &store, paths, &mut retry) {
+                last_activity = SystemTime::now();
+            }
+            retry.reschedule(Instant::now(), true);
         }
         match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(WatchMsg::Paths(paths)) => {
-                if process_batch(&root, &store, paths) {
+                if process_batch(&root, &store, paths, &mut retry) {
                     last_activity = SystemTime::now();
                 }
+                retry.reschedule(Instant::now(), false);
             }
             Ok(WatchMsg::Noise) => {}
             Ok(WatchMsg::Rescan(why)) => {
@@ -307,14 +321,105 @@ pub fn classify_watch_result(res: DebounceEventResult) -> WatchMsg {
     }
 }
 
-/// Re-walk the whole tree after lost events. Never fails the daemon.
-fn full_rescan(root: &Path, store: &SqliteCodeStore) {
+/// Re-walk the whole tree after lost events. Never fails the daemon. `false` when
+/// the db was locked and the rescan has to be tried again.
+fn full_rescan(root: &Path, store: &SqliteCodeStore) -> bool {
     match index_path(root, store) {
-        Ok(s) => log(&format!(
-            "daemon: rescan — {} reindexed, {} unchanged, {} deleted ({} errors)",
-            s.files_indexed, s.files_skipped, s.files_deleted, s.errors
-        )),
-        Err(e) => log(&format!("daemon: rescan failed ({e}) — will retry on the next lost event")),
+        Ok(s) => {
+            log(&format!(
+                "daemon: rescan — {} reindexed, {} unchanged, {} deleted ({} errors)",
+                s.files_indexed, s.files_skipped, s.files_deleted, s.errors
+            ));
+            true
+        }
+        Err(e) if is_busy_error(&e) => {
+            log(&format!("daemon: rescan hit a locked db ({e}) — retrying in {}s", MIN_RESCAN_GAP.as_secs()));
+            false
+        }
+        Err(e) => {
+            log(&format!("daemon: rescan failed ({e}) — will retry on the next lost event"));
+            true
+        }
+    }
+}
+
+/// The startup pass, retried while another process holds the db (a long
+/// `VACUUM`, a manual `icode index`): giving up there made the daemon exit at
+/// once and serve respawn it into the same wall.
+fn initial_sync(root: &Path, store: &SqliteCodeStore) -> Result<crate::index::IndexStats> {
+    let mut pause = RETRY_FIRST;
+    let mut waited = Duration::ZERO;
+    loop {
+        match index_path(root, store) {
+            Err(e) if is_busy_error(&e) && waited < INITIAL_SYNC_PATIENCE => {
+                log(&format!("daemon: initial sync hit a locked db ({e}) — retrying in {}ms", pause.as_millis()));
+                std::thread::sleep(pause);
+                waited += pause;
+                pause = (pause * 2).min(RETRY_MAX);
+            }
+            other => return other,
+        }
+    }
+}
+
+/// First retry delay after the db refused a write; doubles up to [`RETRY_MAX`].
+const RETRY_FIRST: Duration = Duration::from_millis(500);
+const RETRY_MAX: Duration = Duration::from_secs(30);
+/// How long the startup pass keeps retrying a locked db before the daemon gives up.
+const INITIAL_SYNC_PATIENCE: Duration = Duration::from_secs(10 * 60);
+
+/// Work a batch could not do because the db was locked (`SQLITE_BUSY` past the
+/// busy timeout). It used to be written down as a PARSE error of the file and
+/// dropped: the event was gone, and the graph kept the old version of the file
+/// until something touched it again. Now the path goes back into a queue and is
+/// retried with exponential backoff; contention is never reported as bad input.
+#[derive(Debug, Default)]
+pub struct Retry {
+    /// Changed paths to process again.
+    pub paths: Vec<PathBuf>,
+    /// Files whose rows may have been written but whose own edges were not
+    /// resolved (the lock hit after the write): re-resolved on the next attempt,
+    /// because a retry of an unchanged file hash-skips and would never do it.
+    resolve: Vec<PathBuf>,
+    /// Definition names whose cross-file re-grade did not run.
+    touched: HashSet<String>,
+    /// The rank refresh did not run.
+    ranks: bool,
+    at: Option<Instant>,
+    backoff: Option<Duration>,
+}
+
+impl Retry {
+    fn is_empty(&self) -> bool {
+        self.paths.is_empty() && self.resolve.is_empty() && self.touched.is_empty() && !self.ranks
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        self.at.is_some_and(|at| now >= at)
+    }
+
+    /// After a batch: clear the schedule when nothing is left, else arm it — a new
+    /// backoff step after a failed retry, the current one after a fresh batch.
+    fn reschedule(&mut self, now: Instant, after_retry: bool) {
+        if self.is_empty() {
+            self.at = None;
+            self.backoff = None;
+            return;
+        }
+        let step = match self.backoff {
+            None => RETRY_FIRST,
+            Some(b) if after_retry => (b * 2).min(RETRY_MAX),
+            Some(b) => b,
+        };
+        if after_retry || self.at.is_none() {
+            self.at = Some(now + step);
+            self.backoff = Some(step);
+            log(&format!(
+                "daemon: db locked — {} path(s) queued, retrying in {}ms",
+                self.paths.len(),
+                step.as_millis()
+            ));
+        }
     }
 }
 
@@ -326,7 +431,10 @@ fn full_rescan(root: &Path, store: &SqliteCodeStore) {
 /// Returns whether the batch touched any source file this tree indexes (even one
 /// whose bytes turned out unchanged) — the activity signal for the idle exit. A
 /// batch of only excluded paths (our own `.icode` writes, `target/`) is not activity.
-fn process_batch(root: &Path, store: &SqliteCodeStore, mut paths: Vec<PathBuf>) -> bool {
+///
+/// A file the db refused because it was locked goes into `retry` (with whatever
+/// part of the whole-graph follow-up did not run) instead of being reported.
+pub fn process_batch(root: &Path, store: &SqliteCodeStore, mut paths: Vec<PathBuf>, retry: &mut Retry) -> bool {
     paths.sort();
     paths.dedup();
 
@@ -336,7 +444,23 @@ fn process_batch(root: &Path, store: &SqliteCodeStore, mut paths: Vec<PathBuf>) 
     // Function names whose definition set this batch changed (before ∪ after of
     // every re-indexed file, everything a deleted file defined). Edges from OTHER
     // files to these names are re-graded once the whole batch is in place.
-    let mut touched: HashSet<String> = HashSet::new();
+    // Starts with what an earlier, locked-out batch left undone.
+    let mut touched: HashSet<String> = std::mem::take(&mut retry.touched);
+    let mut need_ranks = std::mem::take(&mut retry.ranks);
+    for path in std::mem::take(&mut retry.resolve) {
+        let key = path.to_string_lossy().to_string();
+        match store.resolve_call_edges(Some(&key)) {
+            Ok(()) => {
+                if let Ok(names) = store.function_names_in_file(&key) {
+                    touched.extend(names);
+                }
+                need_ranks = true;
+            }
+            Err(e) if is_busy_error(&e) => retry.resolve.push(path),
+            Err(e) => log(&format!("daemon: edge resolution failed {} ({e})", path.display())),
+        }
+    }
+    let carried = !touched.is_empty() || need_ranks;
 
     for raw in paths {
         // Normalise to the indexer's key form: an absolute path under the
@@ -372,6 +496,7 @@ fn process_batch(root: &Path, store: &SqliteCodeStore, mut paths: Vec<PathBuf>) 
                         deleted += s.files_deleted;
                     }
                 }
+                Err(e) if is_busy_error(&e) => retry.paths.push(path),
                 Err(e) => log(&format!("daemon: subtree sync failed {} ({e})", path.display())),
             }
             continue;
@@ -390,6 +515,13 @@ fn process_batch(root: &Path, store: &SqliteCodeStore, mut paths: Vec<PathBuf>) 
                 // costs a read + a hash instead of a reparse.
                 Ok(s) if s.files_indexed == 0 => {}
                 Ok(_) => reindexed += 1,
+                // Contention, not bad input: the file is fine, the db was busy.
+                // The write may have committed before the lock hit (edge
+                // resolution runs after it), so its edges are re-resolved too.
+                Err(e) if is_busy_error(&e) => {
+                    retry.resolve.push(path.clone());
+                    retry.paths.push(path);
+                }
                 Err(e) => {
                     // A parse/read failure of one file must not kill the daemon. Each
                     // version of a failing file is recorded and logged ONCE: the same
@@ -407,20 +539,29 @@ fn process_batch(root: &Path, store: &SqliteCodeStore, mut paths: Vec<PathBuf>) 
             // Deleted (or moved away) → drop its rows by the stored key.
             match delete_one_file_noting(store, &path.to_string_lossy(), &mut touched) {
                 Ok(()) => deleted += 1,
+                Err(e) if is_busy_error(&e) => retry.paths.push(path),
                 Err(e) => log(&format!("daemon: delete failed {} ({e})", path.display())),
             }
         }
     }
 
-    if reindexed == 0 && deleted == 0 {
+    if reindexed == 0 && deleted == 0 && !carried {
         return relevant; // nothing changed (noise, or unchanged bytes)
     }
 
     // `index_one_file_noting` graded each file's OWN outgoing edges; an edge in an
     // untouched file to a function this batch renamed, removed, added or duplicated
     // still carries the grade of the old definition set. Re-grade exactly those.
-    if let Err(e) = store.regrade_calls_to(&touched) {
-        log(&format!("daemon: cross-file edge re-grade failed ({e}) — some edge confidences may be stale"));
+    match store.regrade_calls_to(&touched) {
+        Ok(_) => {}
+        Err(e) if is_busy_error(&e) => {
+            retry.touched = touched;
+            retry.ranks = true;
+            return true;
+        }
+        Err(e) => {
+            log(&format!("daemon: cross-file edge re-grade failed ({e}) — some edge confidences may be stale"))
+        }
     }
 
     // Graph centrality is a WHOLE-GRAPH property: editing one file can change the rank
@@ -428,8 +569,10 @@ fn process_batch(root: &Path, store: &SqliteCodeStore, mut paths: Vec<PathBuf>) 
     // so without this the `rank` column silently drifts away from the graph it is meant
     // to describe — and search ranking quietly degrades the longer the daemon runs.
     // Cheap: a few passes over the edge list, no parse, no I/O.
-    if let Err(e) = store.compute_symbol_ranks() {
-        log(&format!("daemon: rank refresh failed ({e}) — ranking may be stale"));
+    match store.compute_symbol_ranks() {
+        Ok(()) => {}
+        Err(e) if is_busy_error(&e) => retry.ranks = true,
+        Err(e) => log(&format!("daemon: rank refresh failed ({e}) — ranking may be stale")),
     }
 
     // The batch's writes are in the WAL; fold them back and shrink the file so a

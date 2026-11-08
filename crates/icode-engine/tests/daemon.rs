@@ -515,3 +515,32 @@ fn a_deleted_lock_file_makes_the_lock_stale() {
     fs::remove_file(root.join(".icode/daemon.lock")).unwrap();
     assert!(lock.is_stale());
 }
+
+/// Defect: a change that met a locked db (a long VACUUM, a manual `icode index`)
+/// was written down as a PARSE error and dropped. It must be queued and land on
+/// the retry once the lock is gone. Holds the lock past the 5 s busy timeout.
+#[test]
+fn a_locked_db_queues_the_change_instead_of_recording_a_parse_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = std::fs::canonicalize(dir.path()).expect("canon root");
+    fs::write(root.join("lib.rs"), V1).unwrap();
+    let store = SqliteCodeStore::open(&root).expect("open store");
+    icode_engine::index_path(&root, &store).unwrap();
+    fs::write(root.join("lib.rs"), V2).unwrap();
+    let path = keyed(&root, "lib.rs");
+
+    let holder = rusqlite::Connection::open(root.join(".icode/index.db")).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE; INSERT INTO meta (key, value) VALUES ('hold', '1');").unwrap();
+    let mut retry = icode_engine::Retry::default();
+    icode_engine::process_batch(&root, &store, vec![path.clone()], &mut retry);
+    assert_eq!(retry.paths, vec![path], "the locked-out change is queued");
+    let parse_errors: i64 = holder.query_row("SELECT COUNT(*) FROM parse_errors", [], |r| r.get(0)).unwrap();
+    assert_eq!(parse_errors, 0, "contention is not a parse error");
+    holder.execute_batch("ROLLBACK").unwrap();
+
+    let paths = std::mem::take(&mut retry.paths);
+    icode_engine::process_batch(&root, &store, paths, &mut retry);
+    assert!(retry.paths.is_empty(), "the retry went through");
+    assert!(store.get_function("replaced_marker", None, false).unwrap().is_some(), "the change landed");
+    assert!(store.get_function("original_marker", None, false).unwrap().is_none());
+}

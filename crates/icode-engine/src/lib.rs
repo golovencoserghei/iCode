@@ -27,7 +27,8 @@ pub mod verify;
 
 pub use chunk::{chunks_for_file, rel_display_path, CHUNK_BUDGET_BYTES};
 pub use daemon::{
-    classify_watch_result, idle_timeout, is_content_event, run_daemon, should_exit_idle, DaemonLock, WatchMsg, HEARTBEAT_EVERY,
+    classify_watch_result, idle_timeout, is_content_event, process_batch, run_daemon, should_exit_idle, DaemonLock, Retry, WatchMsg,
+    HEARTBEAT_EVERY,
     SERVE_HEARTBEAT,
 };
 pub use doctor::{diagnose, DiagnosticReport};
