@@ -713,17 +713,34 @@ fn normalise_under_root(root: &Path, raw: &Path) -> PathBuf {
 
 // ──────────────────────────── PID-lock ────────────────────────────
 
-/// The version a daemon writes into its lock file (second line).
+/// The version a daemon records in `<root>/.icode/daemon.version` — the crate
+/// version, i.e. the one CI bumps before building a release.
 pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// `(pid, version)` out of a `daemon.lock`'s contents: the pid on the first line,
-/// the version on the second. Lock files written before the version was recorded
-/// hold only the pid, so the version is `None` there.
+/// File next to `daemon.lock` that holds `"<pid> <version>"` of the daemon that
+/// wrote it. NOT inside the lock: `daemon.lock` must stay a bare pid, because an
+/// older `serve` (0.5.1) parses it with `trim().parse::<i32>()` — a second line
+/// made it believe no daemon runs, and it spawned a doomed one every 60 s.
+pub const DAEMON_VERSION_FILE: &str = "daemon.version";
+
+/// `(pid, version)` out of a `daemon.lock`'s contents: the pid on the first line.
+/// A lock written by an intermediate build may carry the version on a second
+/// line; it is still read, but nothing writes it any more (see
+/// [`DAEMON_VERSION_FILE`] and [`daemon_version`]).
 pub fn parse_lock_file(contents: &str) -> (Option<i32>, Option<String>) {
     let mut lines = contents.lines().map(str::trim);
     let pid = lines.next().and_then(|l| l.parse::<i32>().ok()).filter(|p| *p > 0);
     let version = lines.next().filter(|v| !v.is_empty()).map(str::to_string);
     (pid, version)
+}
+
+/// The version recorded by daemon `pid` for `root`, if the version file was
+/// written by THAT daemon (a file left by an earlier daemon names another pid
+/// and is ignored).
+pub fn daemon_version(root: &Path, pid: i32) -> Option<String> {
+    let text = std::fs::read_to_string(root.join(".icode").join(DAEMON_VERSION_FILE)).ok()?;
+    let (p, v) = text.trim().split_once(' ')?;
+    (p.parse::<i32>().ok()? == pid && !v.trim().is_empty()).then(|| v.trim().to_string())
 }
 
 /// Single-writer guard over `<root>/.icode/daemon.lock`.
@@ -795,14 +812,18 @@ impl DaemonLock {
         }
 
         // We own the lock — stamp our PID (for the next contender's message and
-        // `daemon stop`) and our version (so a `serve` from a newer binary can tell
-        // this daemon is outdated and replace it). Truncate first so a shorter
-        // content can't leave stale trailing bytes.
+        // `daemon stop`), and record our version in its own file (so a `serve` from
+        // a newer binary can tell this daemon is outdated and replace it). Truncate
+        // first so a shorter content can't leave stale trailing bytes.
         // SAFETY: `fd` is valid and we hold the lock.
         unsafe {
             libc::ftruncate(fd, 0);
         }
-        let _ = std::fs::write(&path, format!("{}\n{}\n", std::process::id(), DAEMON_VERSION));
+        let _ = std::fs::write(&path, format!("{}\n", std::process::id()));
+        let _ = std::fs::write(
+            dir.join(DAEMON_VERSION_FILE),
+            format!("{} {}\n", std::process::id(), DAEMON_VERSION),
+        );
 
         Ok(Self { fd, path })
     }

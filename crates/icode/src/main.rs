@@ -1813,8 +1813,8 @@ fn daemon_pid(root: &std::path::Path) -> Option<i32> {
     daemon_info(root).map(|(pid, _)| pid)
 }
 
-/// [`daemon_pid`] plus the version the daemon wrote into its lock (`None` for a
-/// daemon from before versions were recorded).
+/// [`daemon_pid`] plus the version that daemon recorded in `daemon.version`
+/// (`None` for a daemon from before versions were recorded).
 fn daemon_info(root: &std::path::Path) -> Option<(i32, Option<String>)> {
     if !icode_engine::DaemonLock::is_held(root) {
         return None;
@@ -1823,8 +1823,8 @@ fn daemon_info(root: &std::path::Path) -> Option<(i32, Option<String>)> {
         let parsed = std::fs::read_to_string(root.join(".icode/daemon.lock"))
             .ok()
             .map(|s| icode_engine::parse_lock_file(&s));
-        if let Some((Some(pid), version)) = parsed {
-            return Some((pid, version));
+        if let Some((Some(pid), in_lock)) = parsed {
+            return Some((pid, icode_engine::daemon_version(root, pid).or(in_lock)));
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }

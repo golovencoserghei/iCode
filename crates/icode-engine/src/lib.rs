@@ -27,7 +27,7 @@ pub mod verify;
 
 pub use chunk::{chunks_for_file, rel_display_path, CHUNK_BUDGET_BYTES};
 pub use daemon::{
-    classify_watch_result, idle_timeout, is_content_event, parse_lock_file, process_batch, rotate_log_fds, run_daemon, should_exit_idle, DaemonLock, Retry, WatchMsg,
+    classify_watch_result, daemon_version, idle_timeout, is_content_event, parse_lock_file, process_batch, rotate_log_fds, run_daemon, should_exit_idle, DaemonLock, Retry, WatchMsg,
     DAEMON_LOG_MAX_BYTES, DAEMON_VERSION, HEARTBEAT_EVERY,
     SERVE_HEARTBEAT,
 };

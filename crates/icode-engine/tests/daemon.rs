@@ -567,3 +567,23 @@ fn a_running_daemon_rotates_its_own_log() {
     assert_eq!(fs::read_to_string(&log).unwrap(), "after\n", "writes land in the fresh file");
     assert_eq!(fs::metadata(dir.path().join("other")).unwrap().len(), 0);
 }
+
+/// `daemon.lock` stays a bare pid — what an older `serve` parses with
+/// `trim().parse::<i32>()` — and the version lives in `daemon.version`, tied to
+/// the pid that wrote it.
+#[test]
+fn the_lock_holds_only_the_pid_and_the_version_has_its_own_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = std::fs::canonicalize(dir.path()).expect("canon root");
+    let _guard = DaemonLock::acquire(&root).expect("acquire");
+    let lock = fs::read_to_string(root.join(".icode/daemon.lock")).unwrap();
+    let pid = std::process::id() as i32;
+    assert_eq!(lock.trim().parse::<i32>().ok(), Some(pid), "an old serve must read the pid: {lock:?}");
+    assert_eq!(
+        icode_engine::daemon_version(&root, pid).as_deref(),
+        Some(icode_engine::DAEMON_VERSION)
+    );
+    // A version file left by another daemon does not describe this one.
+    fs::write(root.join(".icode/daemon.version"), "999999 9.9.9\n").unwrap();
+    assert_eq!(icode_engine::daemon_version(&root, pid), None);
+}
