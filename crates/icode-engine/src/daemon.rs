@@ -124,7 +124,7 @@ pub fn run_daemon(root: &Path, store: SqliteCodeStore) -> Result<()> {
 
     // 1) Single-writer guard. Held for the whole run; released on drop (also on
     //    crash — the kernel drops the flock when the fd closes).
-    let _lock = DaemonLock::acquire(&root)?;
+    let lock = DaemonLock::acquire(&root)?;
     log(&format!("daemon: lock acquired (pid {})", std::process::id()));
 
     // 2) Initial sync: catch graph edits made while we were down. No embedding —
@@ -171,12 +171,22 @@ pub fn run_daemon(root: &Path, store: SqliteCodeStore) -> Result<()> {
     let mut last_rescan = Instant::now()
         .checked_sub(MIN_RESCAN_GAP)
         .unwrap_or_else(Instant::now);
+    let mut next_identity_check = Instant::now() + IDENTITY_CHECK_EVERY;
     while running.load(Ordering::Relaxed) {
         // A daemon whose tree is gone (a deleted worktree, a cleaned-up scratch
         // dir) has nothing left to watch: exit instead of lingering forever.
         if !root.is_dir() {
             log(&format!("daemon: root {} disappeared — exiting", root.display()));
             break;
+        }
+        // Checked on a clock, not on the receive timeout: a steady stream of
+        // events would otherwise starve the check.
+        if Instant::now() >= next_identity_check {
+            next_identity_check = Instant::now() + IDENTITY_CHECK_EVERY;
+            if let Some(why) = replaced_underneath(&store, &lock) {
+                log(&format!("daemon: {why} — exiting so a fresh daemon can take over"));
+                break;
+            }
         }
         // A pending rescan whose rate-limit gap has passed runs now.
         if rescan_pending && last_rescan.elapsed() >= MIN_RESCAN_GAP {
@@ -223,6 +233,28 @@ pub fn run_daemon(root: &Path, store: SqliteCodeStore) -> Result<()> {
 
     log("daemon: stopping (lock released)");
     Ok(())
+}
+
+/// How often the daemon checks that its db and lock file are still the ones on disk.
+const IDENTITY_CHECK_EVERY: Duration = Duration::from_secs(2);
+
+/// Why this daemon no longer owns what it thinks it owns, or `None`.
+///
+/// Both are open descriptors, and a descriptor outlives its path. After another
+/// process rebuilt the index (schema change) or someone ran `rm -rf .icode`, the
+/// daemon kept writing every change into an unlinked db that nobody reads —
+/// `status` said RUNNING while the graph on disk never moved. And with the lock
+/// file gone too, the next `serve` found no lock at the path, started a second
+/// daemon on a fresh inode, and both believed they were the only one. Exiting is
+/// the whole fix: `serve` restarts a daemon that opens the current files.
+fn replaced_underneath(store: &SqliteCodeStore, lock: &DaemonLock) -> Option<&'static str> {
+    if store.db_file_replaced() {
+        return Some("the index db was replaced or deleted underneath this daemon");
+    }
+    if lock.is_stale() {
+        return Some("the daemon lock file was replaced or deleted");
+    }
+    None
 }
 
 /// Minimum spacing between two full rescans triggered by lost events.
@@ -469,6 +501,7 @@ fn normalise_under_root(root: &Path, raw: &Path) -> PathBuf {
 /// (blocking) watch loop: acquire → second `acquire` is `Err` → drop → re-acquire.
 pub struct DaemonLock {
     fd: libc::c_int,
+    path: PathBuf,
 }
 
 impl DaemonLock {
@@ -533,11 +566,26 @@ impl DaemonLock {
         }
         let _ = std::fs::write(&path, format!("{}\n", std::process::id()));
 
-        Ok(Self { fd })
+        Ok(Self { fd, path })
     }
 }
 
 impl DaemonLock {
+    /// The held lock is no longer the file at its path (deleted or replaced), so
+    /// it excludes nobody: a new daemon would lock the new file.
+    pub fn is_stale(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: `fstat` on the descriptor we own into a zeroed struct.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(self.fd, &mut st) } != 0 {
+            return false; // cannot tell; do not kill a working daemon over it
+        }
+        match std::fs::metadata(&self.path) {
+            Ok(m) => m.dev() != st.st_dev as u64 || m.ino() != st.st_ino as u64,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+
     /// Whether a live daemon holds `<root>/.icode/daemon.lock` right now.
     ///
     /// The kernel's flock IS the liveness signal: it is held exactly as long as the

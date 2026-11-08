@@ -174,6 +174,11 @@ pub struct SqliteCodeStore {
     /// by its OWN mutex — never held together with `conn` — so reading the cache
     /// never blocks a db write and vice-versa. `None` until first materialized.
     adjacency_cache: Mutex<Option<(u64, Arc<CachedAdjacency>)>>,
+    /// The db file this store opened and its `(dev, ino)` at open time. A file
+    /// replaced underneath a long-lived handle (a schema rebuild, `rm -rf .icode`)
+    /// keeps the handle writing into an unlinked inode nobody else reads; the daemon
+    /// compares this against the path to notice. `None` for in-memory stores.
+    db_identity: Option<open::FileIdentity>,
     /// Opened read-only because the index could not be written (read-only file
     /// system, no permission): reads work, every write fails.
     read_only: bool,
@@ -227,6 +232,7 @@ impl SqliteCodeStore {
             cache_conn: None,
             graph_epoch: AtomicU64::new(0),
             adjacency_cache: Mutex::new(None),
+            db_identity: open::FileIdentity::of(&db_path),
             read_only: true,
             #[cfg(test)]
             rebuild_count: AtomicU64::new(0),
@@ -1788,6 +1794,7 @@ impl SqliteCodeStore {
             cache_conn: None,
             graph_epoch: AtomicU64::new(0),
             adjacency_cache: Mutex::new(None),
+            db_identity: None,
             read_only: false,
             #[cfg(test)]
             rebuild_count: AtomicU64::new(0),

@@ -456,3 +456,62 @@ fn a_project_inside_an_excluded_named_dir_stays_live() {
     assert!(reader.get_function("inBuild", None, true).unwrap().is_none(), "<root>/build/ stays excluded");
     fs::remove_dir_all(&root).unwrap(); // stops the daemon
 }
+
+/// Start a daemon on `root` in a thread; the receiver yields its result.
+fn spawn_daemon_thread(root: &std::path::Path) -> std::sync::mpsc::Receiver<bool> {
+    let store = SqliteCodeStore::open(root).expect("open store");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let watched = root.to_path_buf();
+    std::thread::spawn(move || {
+        let r = icode_engine::run_daemon(&watched, store);
+        let _ = tx.send(r.is_ok());
+    });
+    let lock = root.join(".icode/daemon.lock");
+    for _ in 0..100 {
+        if fs::read_to_string(&lock).map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    rx
+}
+
+/// Defect: after `rm -rf .icode` the daemon kept writing into the unlinked db
+/// (status RUNNING, graph never updated) and the next serve started a second
+/// "single" daemon on the fresh lock file. It must notice and exit.
+#[test]
+fn daemon_exits_when_its_index_dir_is_deleted() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = std::fs::canonicalize(dir.path()).expect("canon root");
+    fs::write(root.join("lib.rs"), V1).unwrap();
+    let rx = spawn_daemon_thread(&root);
+    fs::remove_dir_all(root.join(".icode")).unwrap();
+    let exited = rx.recv_timeout(std::time::Duration::from_secs(10));
+    assert_eq!(exited, Ok(true), "daemon must exit once its db and lock are gone");
+}
+
+/// Same, when another process swapped in a rebuilt db under the same name.
+#[test]
+fn daemon_exits_when_its_db_is_replaced() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = std::fs::canonicalize(dir.path()).expect("canon root");
+    fs::write(root.join("lib.rs"), V1).unwrap();
+    let rx = spawn_daemon_thread(&root);
+    let db = root.join(".icode/index.db");
+    let other = root.join(".icode/other.db");
+    fs::copy(&db, &other).unwrap();
+    fs::rename(&other, &db).unwrap();
+    let exited = rx.recv_timeout(std::time::Duration::from_secs(10));
+    assert_eq!(exited, Ok(true), "daemon must exit once its db file was replaced");
+}
+
+#[test]
+fn a_deleted_lock_file_makes_the_lock_stale() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = std::fs::canonicalize(dir.path()).expect("canon root");
+    let lock = DaemonLock::acquire(&root).unwrap();
+    assert!(!lock.is_stale());
+    fs::remove_file(root.join(".icode/daemon.lock")).unwrap();
+    assert!(lock.is_stale());
+}

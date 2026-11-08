@@ -17,6 +17,7 @@
 //! moved into place with an atomic `rename` (so the path always names either the
 //! old db or a complete new one), and the busy timeout is set first.
 
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -81,6 +82,29 @@ pub(crate) fn enable_wal(conn: &Connection, wait: Duration) -> Result<()> {
                 pause = (pause * 2).min(Duration::from_millis(200));
             }
             Err(e) => return Err(store_err(e)),
+        }
+    }
+}
+
+/// `(dev, ino)` of a file, with the path it was taken from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileIdentity {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl FileIdentity {
+    pub(crate) fn of(path: &Path) -> Option<Self> {
+        let m = std::fs::metadata(path).ok()?;
+        Some(Self { path: path.to_path_buf(), dev: m.dev(), ino: m.ino() })
+    }
+
+    /// The path now names a different file, or nothing.
+    fn replaced(&self) -> bool {
+        match std::fs::metadata(&self.path) {
+            Ok(m) => m.dev() != self.dev || m.ino() != self.ino,
+            Err(_) => true,
         }
     }
 }
@@ -257,6 +281,7 @@ fn open_read_only(root: &Path, db_path: &Path) -> Option<SqliteCodeStore> {
         cache_conn: None,
         graph_epoch: std::sync::atomic::AtomicU64::new(0),
         adjacency_cache: std::sync::Mutex::new(None),
+        db_identity: FileIdentity::of(db_path),
         read_only: true,
         #[cfg(test)]
         rebuild_count: std::sync::atomic::AtomicU64::new(0),
@@ -272,10 +297,20 @@ fn open_locked(dir: &Path, db_path: &Path, locked: bool) -> Result<SqliteCodeSto
         rebuild_fresh(dir, db_path)?;
     }
     let conn = Connection::open(db_path).map_err(store_err)?;
-    SqliteCodeStore::from_conn(conn)
+    let mut store = SqliteCodeStore::from_conn(conn)?;
+    store.db_identity = FileIdentity::of(db_path);
+    Ok(store)
 }
 
 impl SqliteCodeStore {
+    /// The db file this handle writes no longer is the one at its path: it was
+    /// replaced (a schema rebuild by another process) or deleted (`rm -rf
+    /// .icode`). Every write from here on lands in an unlinked inode nobody reads.
+    /// `false` for an in-memory store.
+    pub fn db_file_replaced(&self) -> bool {
+        self.db_identity.as_ref().is_some_and(FileIdentity::replaced)
+    }
+
     /// Opened read-only because the index could not be written.
     pub fn is_read_only(&self) -> bool {
         self.read_only
@@ -393,6 +428,16 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         holder.execute_batch("COMMIT").unwrap();
         t.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_replaced_or_deleted_db_is_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = SqliteCodeStore::open(dir.path()).unwrap();
+        assert!(!s.db_file_replaced());
+        std::fs::remove_dir_all(dir.path().join(".icode")).unwrap();
+        assert!(s.db_file_replaced());
+        assert!(!SqliteCodeStore::open_in_memory().unwrap().db_file_replaced());
     }
 
     #[test]
