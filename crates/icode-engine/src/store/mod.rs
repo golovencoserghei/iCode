@@ -3390,7 +3390,8 @@ fn grade_calls(conn: &Connection, filter: &str, args: &[&dyn rusqlite::types::To
 /// type — is a method call on a value. For Rust, a path call into `std`/`core`/
 /// `alloc` is marked too: `std::mem::take()` is not the project's `take`.
 ///
-/// Idempotent; scoped to one file's calls when `path` is given.
+/// Idempotent and RECOMPUTING (a stale mark is cleared, see below); scoped to one
+/// file's calls when `path` is given.
 fn mark_receiver_calls(conn: &Connection, path: Option<&str>) -> Result<()> {
     // Project path suffixes: file stems and directories, every trailing slice.
     let mut project: HashSet<String> = HashSet::new();
@@ -3450,12 +3451,13 @@ fn mark_receiver_calls(conn: &Connection, path: Option<&str>) -> Result<()> {
         }
     }
     let sql = format!(
-        "SELECT c.id, c.file_id, c.receiver, f.language FROM calls c JOIN files f ON f.id = c.file_id{} \
-         {} c.is_method = 0 AND c.receiver IS NOT NULL AND c.receiver != ''",
+        "SELECT c.id, c.file_id, c.receiver, f.language, c.is_method FROM calls c JOIN files f ON f.id = c.file_id{} \
+         {} c.receiver IS NOT NULL AND c.receiver != ''",
         file_filter,
         if path.is_some() { "AND" } else { "WHERE" },
     );
-    let mut to_mark: Vec<i64> = Vec::new();
+    // (id, new is_method) for every row whose flag must change.
+    let mut to_set: Vec<(i64, bool)> = Vec::new();
     {
         let mut stmt = conn.prepare(&sql).map_err(store_err)?;
         let mut rows = stmt.query(args.as_slice()).map_err(store_err)?;
@@ -3464,6 +3466,7 @@ fn mark_receiver_calls(conn: &Connection, path: Option<&str>) -> Result<()> {
             let file_id: i64 = r.get(1).map_err(store_err)?;
             let receiver: String = r.get(2).map_err(store_err)?;
             let lang: String = r.get(3).map_err(store_err)?;
+            let current = r.get::<_, i64>(4).map_err(store_err)? != 0;
             let root = receiver_root(&receiver);
             if SELF_RECEIVERS.contains(&root) {
                 continue;
@@ -3474,16 +3477,27 @@ fn mark_receiver_calls(conn: &Connection, path: Option<&str>) -> Result<()> {
                 "rust" | "php" => lang == "rust" && matches!(root, "std" | "core" | "alloc"),
                 _ => builtin || !module_names.get(&file_id).is_some_and(|n| n.contains(root)),
             };
-            if foreign {
-                to_mark.push(id);
+            // The flag is RECOMPUTED, not only raised: whether a receiver names a
+            // project module depends on which files are indexed now, so a receiver
+            // marked while its module was missing (or before a rule change) must be
+            // able to drop back to a free call. Only where this pass is the sole
+            // source of the flag — JS/TS/Go set nothing at parse time, and Python's
+            // parse-time flag (receiver root not imported at all) implies `foreign`.
+            // Rust/PHP/Java carry grammar-level flags the parser owns: only raised.
+            let want = match lang.as_str() {
+                "javascript" | "typescript" | "go" | "python" => foreign,
+                _ => current || foreign,
+            };
+            if want != current {
+                to_set.push((id, want));
             }
         }
     }
-    if !to_mark.is_empty() {
-        let mut stmt = conn.prepare("UPDATE calls SET is_method = 1 WHERE id = ?1").map_err(store_err)?;
+    if !to_set.is_empty() {
+        let mut stmt = conn.prepare("UPDATE calls SET is_method = ?2 WHERE id = ?1").map_err(store_err)?;
         conn.execute_batch("SAVEPOINT mark_receivers").map_err(store_err)?;
-        for id in to_mark {
-            if let Err(e) = stmt.execute([id]) {
+        for (id, want) in to_set {
+            if let Err(e) = stmt.execute(rusqlite::params![id, want as i64]) {
                 let _ = conn.execute_batch("ROLLBACK TO mark_receivers; RELEASE mark_receivers");
                 return Err(store_err(e));
             }

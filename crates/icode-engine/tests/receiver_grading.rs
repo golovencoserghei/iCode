@@ -247,3 +247,25 @@ fn an_old_index_requalifies_self_calls_without_a_reparse() {
     assert_eq!(e.resolved_callee.as_deref(), Some("Foo::build"), "{e:?}");
     assert_eq!(e.certainty(), Certainty::Exact, "{e:?}");
 }
+
+/// `is_method` is recomputed, not only raised: `util.helper()` is method syntax while
+/// `lib/util` is not part of the project, and becomes module access (a free call)
+/// once that module is indexed — the next full pass must clear the stale mark.
+#[test]
+fn a_stale_method_mark_is_cleared_when_the_module_joins_the_project() {
+    let (dir, store) = indexed(&[
+        ("app.js", "import * as util from 'lib/util';\nfunction f() { return util.helper(); }\n"),
+        ("other.js", "function helper() { return 0; }\n"),
+    ]);
+    let e = edge(&callees(&store, "f"), "f", "helper").clone();
+    assert!(e.is_method, "external module: method syntax {e:?}");
+    assert!(store.get_callers("helper", 10).unwrap().is_empty());
+    fs::remove_file(dir.path().join("other.js")).unwrap();
+    fs::create_dir_all(dir.path().join("lib")).unwrap();
+    fs::write(dir.path().join("lib/util.js"), "export function helper() { return 1; }\n").unwrap();
+    index_path(dir.path(), &store).unwrap();
+    let e = edge(&callees(&store, "f"), "f", "helper").clone();
+    assert!(!e.is_method, "project module now: free call {e:?}");
+    let callers = store.get_callers("helper", 10).unwrap();
+    assert!(callers.iter().any(|c| c.caller == "f"), "{callers:?}");
+}
