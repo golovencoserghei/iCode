@@ -3273,8 +3273,9 @@ fn resolve_callee_guess(
     let recv = receiver.map(str::trim).filter(|r| !r.is_empty())?;
     let sep = qualifier_sep(lang);
     match recv {
-        // Self-referential receivers → the caller's own enclosing type.
-        "self" | "$this" | "this" | "cls" | "static" => {
+        // Self-referential receivers → the caller's own enclosing type. Rust's
+        // `Self::method()` names the impl block's type exactly like `self.method()`.
+        "self" | "Self" | "$this" | "this" | "cls" | "static" => {
             enclosing_type(caller_qual, sep).map(|ty| format!("{ty}{sep}{callee}"))
         }
         // `parent::` → the enclosing class's first declared base (when known here).
@@ -3298,7 +3299,7 @@ fn resolve_callee_guess(
 /// re-resolved on the next index pass (see [`SqliteCodeStore::resolution_outdated`])
 /// — only `calls.confidence`/`is_method`/`resolved_callee` are rewritten, nothing is
 /// re-parsed and nothing is thrown away.
-const RESOLVE_VERSION: u32 = 2;
+const RESOLVE_VERSION: u32 = 3;
 const RESOLVE_VERSION_KEY: &str = "resolve_version";
 
 /// Receivers that are runtime/standard-library globals, never a project module:
@@ -3492,6 +3493,41 @@ fn mark_receiver_calls(conn: &Connection, path: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// Re-derive the qualified guess of Rust `Self::m()` calls stored without one.
+///
+/// Before RESOLVE_VERSION 3 `resolve_callee_guess` did not know `Self`, guessed the
+/// literal `Self::m`, and the grading pass nulled it — so every `Self::` call in an
+/// existing index sat at "ambiguous". The guess is file-local (caller's enclosing
+/// type), so it can be rebuilt here without re-parsing. No-op once requalified.
+fn requalify_self_calls(conn: &Connection, filter: &str, args: &[&dyn rusqlite::types::ToSql]) -> Result<()> {
+    let sql = format!(
+        "SELECT id, caller, callee FROM calls \
+         WHERE receiver = 'Self' AND resolved_callee IS NULL \
+           AND file_id IN (SELECT id FROM files WHERE language = 'rust'){filter}"
+    );
+    let mut fix: Vec<(i64, String)> = Vec::new();
+    {
+        let mut stmt = conn.prepare(&sql).map_err(store_err)?;
+        let mut rows = stmt.query(args).map_err(store_err)?;
+        while let Some(r) = rows.next().map_err(store_err)? {
+            let id: i64 = r.get(0).map_err(store_err)?;
+            let caller: String = r.get(1).map_err(store_err)?;
+            let callee: String = r.get(2).map_err(store_err)?;
+            if let Some(g) = resolve_callee_guess(&caller, &callee, Some("Self"), Language::Rust, &[]) {
+                fix.push((id, g));
+            }
+        }
+    }
+    if fix.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare("UPDATE calls SET resolved_callee = ?2 WHERE id = ?1").map_err(store_err)?;
+    for (id, g) in fix {
+        stmt.execute(rusqlite::params![id, g]).map_err(store_err)?;
+    }
+    Ok(())
+}
+
 /// Resolve a function (then class) by `name`, optionally preferring `file_hint`.
 /// Returns the wrapped definition, the symbol's path, and its qualified name.
 impl SqliteCodeStore {
@@ -3532,6 +3568,7 @@ impl SqliteCodeStore {
         //    `mark_receiver_calls`: afterwards `is_method = 1` means exactly that, in
         //    every language, and every read query's soundness rule applies to it.
         mark_receiver_calls(&conn, path)?;
+        requalify_self_calls(&conn, filter, args.as_slice())?;
         grade_calls(&conn, filter, args.as_slice())?;
         if path.is_none() {
             conn.execute(

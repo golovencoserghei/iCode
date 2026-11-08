@@ -192,3 +192,58 @@ fn an_index_graded_by_old_rules_is_regraded_without_a_reparse() {
     let c = edge(&callees(&store, "f"), "f", "round").clone();
     assert_eq!(c.certainty(), Certainty::Ambiguous, "{c:?}");
 }
+
+/// Rust `Self::m()` names the impl block's type exactly like `self.m()`. It used to
+/// be guessed as the literal `Self::m`, which matches no definition, so every such
+/// call fell back to the bare name and — with a homonym elsewhere — to "ambiguous".
+#[test]
+fn rust_self_path_calls_resolve_to_the_impl_type() {
+    let (_d, store) = indexed(&[(
+        "lib.rs",
+        r#"
+pub struct Foo;
+pub struct Bar;
+impl Foo {
+    fn build() -> Self { Foo }
+    pub fn make() -> Self { Self::build() }
+}
+impl Bar {
+    fn build() -> Self { Bar }
+}
+"#,
+    )]);
+    let out = callees(&store, "Foo::make");
+    let e = edge(&out, "make", "build");
+    assert_eq!(e.resolved_callee.as_deref(), Some("Foo::build"), "{e:?}");
+    assert!(e.confidence >= 0.9, "an exact Self:: call is not ambiguous: {e:?}");
+    let callers = store.get_callers("Foo::build", 10).unwrap();
+    assert!(callers.iter().any(|c| c.caller.ends_with("make")), "{callers:?}");
+    assert!(
+        !store.get_callers("Bar::build", 10).unwrap().iter().any(|c| c.caller.ends_with("make")),
+        "Self:: inside impl Foo is not a call to Bar::build"
+    );
+}
+
+/// An index written before `Self` was understood holds `Self::` calls with the
+/// guess already nulled; the version-triggered re-resolve rebuilds it, no re-parse.
+#[test]
+fn an_old_index_requalifies_self_calls_without_a_reparse() {
+    let (dir, store) = indexed(&[(
+        "lib.rs",
+        "pub struct Foo;\npub struct Bar;\nimpl Foo {\n    fn build() {}\n    pub fn make() { Self::build() }\n}\nimpl Bar {\n    fn build() {}\n}\n",
+    )]);
+    drop(store);
+    let db = dir.path().join(".icode/index.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "UPDATE calls SET resolved_callee = NULL, confidence = 0.3; DELETE FROM meta WHERE key = 'resolve_version';",
+    )
+    .unwrap();
+    drop(conn);
+    let store = SqliteCodeStore::open(dir.path()).unwrap();
+    let stats = index_path(Path::new(dir.path()), &store).unwrap();
+    assert_eq!(stats.files_indexed, 0, "nothing re-parsed");
+    let e = edge(&callees(&store, "Foo::make"), "make", "build").clone();
+    assert_eq!(e.resolved_callee.as_deref(), Some("Foo::build"), "{e:?}");
+    assert_eq!(e.certainty(), Certainty::Exact, "{e:?}");
+}
