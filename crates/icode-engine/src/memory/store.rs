@@ -383,6 +383,15 @@ impl SqliteMemoryStore {
 // ──────────────────────────── write side ────────────────────────────
 
 impl WritableMemoryStore for SqliteMemoryStore {
+    fn set_importance_category(
+        &self,
+        id: &MemoryId,
+        importance: Option<f32>,
+        category: Option<Category>,
+    ) -> Result<()> {
+        SqliteMemoryStore::set_importance_category(self, id, importance, category)
+    }
+
     fn add(&self, mut mem: NewMemory) -> Result<AddOutcome> {
         // A secret never reaches the row, the fts index or the embedder.
         mem.content = redact_secrets(&mem.content).text;

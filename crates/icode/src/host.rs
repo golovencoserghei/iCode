@@ -535,7 +535,10 @@ fn op_memory_update(args: &Map<String, Value>) -> HostResult {
             .update(&id, content, tags.as_deref())
             .map_err(write_error)?;
     }
-    base.set_importance_category(&id, importance.map(|i| i as f32), category)
+    // Through the audit decorator like every other host write: an importance or
+    // category change (e.g. a promotion) must leave a line in `wal.jsonl`.
+    audited(&base)
+        .set_importance_category(&id, importance.map(|i| i as f32), category)
         .map_err(write_error)?;
     let rec = owned_record(&base, &project, &id)?;
     Ok(json!({ "item": record_json(&rec, Utc::now()) }))

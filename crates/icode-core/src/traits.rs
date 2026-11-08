@@ -174,6 +174,17 @@ pub trait WritableMemoryStore: Send + Sync {
     fn upsert_project(&self, name: &str, root_path: &str) -> Result<()>;
     /// Record a session touch (updates last_session_at).
     fn touch_session(&self, project: &str, session_id: &str) -> Result<()>;
+    /// Change a record's importance and/or category — metadata only, no
+    /// re-embed. A store that cannot do it says so (`Error::Store`) by default.
+    fn set_importance_category(
+        &self,
+        id: &MemoryId,
+        importance: Option<f32>,
+        category: Option<Category>,
+    ) -> Result<()> {
+        let _ = (id, importance, category);
+        Err(crate::error::Error::Store("set_importance_category is not supported by this store".into()))
+    }
 }
 
 /// Full memory store = read + write (object-safe; used as `Arc<dyn MemoryStore>`).

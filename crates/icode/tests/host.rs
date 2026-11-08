@@ -332,6 +332,14 @@ fn update_resolve_delete_check_ownership_and_work_without_an_embedder() {
     // Every write is journaled next to the db.
     let wal = std::fs::read_to_string(h.join(".icode/wal.jsonl")).unwrap();
     assert!(wal.contains("mem_A__demo") && wal.contains("mem_B__demo"), "{wal}");
+    // …including a metadata-only change (importance / category).
+    let meta: Vec<Value> = wal
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["op"] == "set_meta" && v["id"] == "mem_B__demo")
+        .collect();
+    assert_eq!(meta.len(), 1, "{wal}");
+    assert_eq!(meta[0]["category"], "decision");
 }
 
 #[test]
