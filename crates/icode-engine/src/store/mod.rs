@@ -9,6 +9,7 @@
 //! `Send + Sync`, so the connection is guarded by a `Mutex`. Single-writer SQLite
 //! makes this the correct serialization point anyway.
 
+mod open;
 mod schema;
 mod subsystems;
 mod vector;
@@ -24,6 +25,8 @@ use icode_core::traits::{CodeReadStore, CodeWriteStore};
 use regex::Regex;
 use rusqlite::Connection;
 
+pub(crate) use open::enable_wal;
+pub use open::{is_busy_error, INDEX_COMPLETE_KEY};
 pub use vector::Vec0Index;
 
 /// Schema generation. Bumped whenever the on-disk layout changes incompatibly;
@@ -171,6 +174,14 @@ pub struct SqliteCodeStore {
     /// by its OWN mutex — never held together with `conn` — so reading the cache
     /// never blocks a db write and vice-versa. `None` until first materialized.
     adjacency_cache: Mutex<Option<(u64, Arc<CachedAdjacency>)>>,
+    /// The db file this store opened and its `(dev, ino)` at open time. A file
+    /// replaced underneath a long-lived handle (a schema rebuild, `rm -rf .icode`)
+    /// keeps the handle writing into an unlinked inode nobody else reads; the daemon
+    /// compares this against the path to notice. `None` for in-memory stores.
+    db_identity: Option<open::FileIdentity>,
+    /// Opened read-only because the index could not be written (read-only file
+    /// system, no permission): reads work, every write fails.
+    read_only: bool,
     /// Test-only tally of how many times the adjacency was rebuilt from SQL (a
     /// cache HIT does not increment it), so tests can prove the cache is used.
     #[cfg(test)]
@@ -183,25 +194,13 @@ impl SqliteCodeStore {
     ///
     /// If an existing db carries an incompatible `user_version` (an older iCode
     /// schema, or a stale `.icode` left by a different tool that reused the path),
-    /// it is deleted and rebuilt rather than crashing on a schema mismatch — the
-    /// per-project index is regenerable from source.
+    /// it is replaced by a freshly built one rather than crashing on a schema
+    /// mismatch — the per-project index is regenerable from source. The check and
+    /// the rebuild run under `.icode/index.lock`; see the `open` submodule.
     pub fn open(root: &Path) -> Result<Self> {
         // Register vec0 BEFORE opening any connection that will see `vec_code`.
         register_sqlite_vec();
-
-        let dir = root.join(".icode");
-        std::fs::create_dir_all(&dir).map_err(|e| Error::Io(e.to_string()))?;
-        let db_path = dir.join("index.db");
-
-        if db_path.exists() && !Self::db_is_current(&db_path)? {
-            // Discard the incompatible db and its WAL/SHM sidecars.
-            let _ = std::fs::remove_file(&db_path);
-            let _ = std::fs::remove_file(dir.join("index.db-wal"));
-            let _ = std::fs::remove_file(dir.join("index.db-shm"));
-        }
-
-        let conn = Connection::open(&db_path).map_err(store_err)?;
-        Self::from_conn(conn)
+        open::open_project_store(root)
     }
 
     /// Open an EXISTING index read-only: no `.icode` dir creation, no deletion of
@@ -233,6 +232,8 @@ impl SqliteCodeStore {
             cache_conn: None,
             graph_epoch: AtomicU64::new(0),
             adjacency_cache: Mutex::new(None),
+            db_identity: open::FileIdentity::of(&db_path),
+            read_only: true,
             #[cfg(test)]
             rebuild_count: AtomicU64::new(0),
         }))
@@ -275,13 +276,18 @@ impl SqliteCodeStore {
             std::fs::create_dir_all(parent).map_err(|e| Error::Io(e.to_string()))?;
         }
         let conn = Connection::open(&path).map_err(store_err)?;
-        conn.pragma_update(None, "journal_mode", "WAL").map_err(store_err)?;
+        // Wait on a busy db BEFORE the first statement that needs a lock (see
+        // `from_conn`), and retry the WAL switch, which ignores the busy handler.
         conn.busy_timeout(std::time::Duration::from_millis(5_000)).map_err(store_err)?;
+        open::enable_wal(&conn, std::time::Duration::from_millis(5_000))?;
         conn.execute_batch(DDL).map_err(store_err)?;
         let cache = Arc::new(Mutex::new(conn));
         // Fold this project's local cache into the shared one (once) so chunks
         // already embedded here are not re-embedded after the switch.
-        self.migrate_local_cache_into(&cache)?;
+        // Nothing to fold out of an index we cannot write (the fold stamps a flag).
+        if !self.read_only {
+            self.migrate_local_cache_into(&cache)?;
+        }
         self.cache_conn = Some(cache);
         Ok(self)
     }
@@ -1704,21 +1710,31 @@ impl SqliteCodeStore {
     /// connection (dropped before the caller may delete the file).
     fn db_is_current(db_path: &Path) -> Result<bool> {
         let conn = Connection::open(db_path).map_err(store_err)?;
+        conn.busy_timeout(std::time::Duration::from_millis(5_000)).map_err(store_err)?;
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(store_err)?;
         Ok(v == SCHEMA_VERSION)
     }
 
-    fn from_conn(conn: Connection) -> Result<Self> {
-        conn.pragma_update(None, "journal_mode", "WAL").map_err(store_err)?;
-        conn.pragma_update(None, "foreign_keys", "ON").map_err(store_err)?;
+    fn from_conn(mut conn: Connection) -> Result<Self> {
+        // Every multi-statement write takes the write lock at BEGIN. A DEFERRED
+        // transaction starts as a reader and upgrades at its first write; when
+        // another process committed in between, SQLite answers SQLITE_BUSY at once
+        // (the snapshot is stale — waiting cannot help), which bypasses the busy
+        // timeout: parallel `icode index` runs failed "database is locked" that way.
+        conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
         // Multiple processes share one `.icode/index.db` (daemon writes the graph;
         // `serve`/`web` now write vectors on-demand). WAL allows one writer at a
         // time; without a busy timeout a concurrent writer fails fast with
         // SQLITE_BUSY. Wait briefly instead so cross-process writes serialise
-        // cleanly rather than erroring.
+        // cleanly rather than erroring. FIRST, before any statement that takes a
+        // lock: with the WAL switch ahead of it, 2-3 of 4 parallel first opens
+        // failed "database is locked" without waiting at all.
         conn.busy_timeout(std::time::Duration::from_millis(5_000)).map_err(store_err)?;
+        // The journal-mode change does not go through the busy handler; retry it.
+        open::enable_wal(&conn, std::time::Duration::from_millis(5_000))?;
+        conn.pragma_update(None, "foreign_keys", "ON").map_err(store_err)?;
 
         // ── Performance PRAGMAs (Wave 2) ──────────────────────────────────────
         // Under WAL the journal default is `synchronous=FULL`, which fsyncs on
@@ -1767,12 +1783,19 @@ impl SqliteCodeStore {
             }
         }
         // Stamp the schema generation so a future incompatible version is detected.
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(store_err)?;
+        // Only when it differs: a write on every open made an index on a read-only
+        // file system (or a full disk) impossible to open at all.
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(store_err)?;
+        if version != SCHEMA_VERSION {
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(store_err)?;
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             cache_conn: None,
             graph_epoch: AtomicU64::new(0),
             adjacency_cache: Mutex::new(None),
+            db_identity: None,
+            read_only: false,
             #[cfg(test)]
             rebuild_count: AtomicU64::new(0),
         })

@@ -1132,10 +1132,50 @@ fn report_pending(store: &SqliteCodeStore, model: &str, reason: &str) {
 /// Absolute path to THIS binary, for the MCP `command` field. Falls back to the
 /// bare name `icode` (resolved via PATH) when the exe path can't be determined.
 fn icode_exe_path() -> String {
-    std::env::current_exe()
-        .ok()
+    resolve_icode_exe()
         .and_then(|p| p.to_str().map(str::to_string))
         .unwrap_or_else(|| "icode".to_string())
+}
+
+/// The icode binary to launch, resolved afresh, or `None` if no candidate exists.
+///
+/// `current_exe()` alone is not enough for a long-lived `serve`: after an update
+/// replaces the binary, `/proc/self/exe` names `…/icode (deleted)`, and spawning
+/// that path failed every time — the watcher could never be restarted. In order:
+/// the running binary if it is still on disk; the same path without the
+/// ` (deleted)` suffix (the updated binary that replaced it); `argv[0]`; `icode`
+/// on `PATH`; `~/.local/bin/icode`. Each must be an existing file.
+fn resolve_icode_exe() -> Option<PathBuf> {
+    let home_bin = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/bin/icode"));
+    let path_bin = std::env::var_os("PATH").and_then(|p| {
+        std::env::split_paths(&p).map(|d| d.join("icode")).find(|c| c.is_file())
+    });
+    let argv0 = std::env::args_os().next().map(PathBuf::from).filter(|p| p.components().count() > 1);
+    exe_candidates(std::env::current_exe().ok(), argv0, path_bin, home_bin)
+        .into_iter()
+        .find(|c| c.is_file())
+}
+
+/// The ordered launch candidates (see [`resolve_icode_exe`]); split out so the
+/// `(deleted)` handling is testable.
+fn exe_candidates(
+    current: Option<PathBuf>,
+    argv0: Option<PathBuf>,
+    path_bin: Option<PathBuf>,
+    home_bin: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(cur) = current {
+        let text = cur.to_string_lossy().to_string();
+        match text.strip_suffix(" (deleted)") {
+            Some(stripped) => out.push(PathBuf::from(stripped)),
+            None => out.push(cur),
+        }
+    }
+    out.extend(argv0);
+    out.extend(path_bin);
+    out.extend(home_bin);
+    out
 }
 
 /// Render the Claude Code MCP registration snippet for this binary. Emits `serve`
@@ -1374,14 +1414,28 @@ fn run_serve(path: Option<PathBuf>) -> anyhow::Result<()> {
         // every session pay that to re-confirm what it already had is how the
         // handshake got into trouble in the first place. The watcher, plus the next
         // startup pass, is what keeps a re-syncing graph honest.
-        let already_indexed = store.stats().map(|s| s.files > 0).unwrap_or(false);
+        //
+        // "Populated" means a pass COMPLETED, not merely that rows exist: a first
+        // pass killed midway (a client that gave up, a crash) leaves thousands of
+        // files and no edges past that point, and counting rows took that fragment
+        // for a finished graph forever. `index_path` stamps the store when it gets
+        // to the end; without the stamp this session runs the pass and tools wait
+        // on it and label what they answer before it lands.
+        let has_files = store.stats().map(|s| s.files > 0).unwrap_or(false);
+        let already_indexed = has_files && store.index_complete();
+        if has_files && !already_indexed {
+            eprintln!("icode serve: the index was never completed (an earlier first pass was cut short) — re-running it");
+        }
         let (signal, sync_handle) = icode_serve::mcp::sync_channel();
         let sync_handle = if already_indexed {
             icode_serve::mcp::SyncHandle::ready()
         } else {
             sync_handle
         };
-        match unindexable_root(&root) {
+        let unwritable = store.is_read_only().then_some(
+            "its index is not writable (read-only file system or no permission) — serving the existing graph",
+        );
+        match unindexable_root(&root).or(unwritable) {
             Some(reason) => {
                 eprintln!(
                     "icode serve: NOT indexing {} ({reason}). Memory tools work as usual; \
@@ -1419,6 +1473,7 @@ fn run_serve(path: Option<PathBuf>) -> anyhow::Result<()> {
                 if want_daemon {
                     let root_hb = root.clone();
                     let done_hb = startup_done.clone();
+                    let restarts = Arc::new(std::sync::Mutex::new(WatcherRestarts::default()));
                     touch_serve_heartbeat(&root_hb);
                     tokio::spawn(async move {
                         let mut every = tokio::time::interval(icode_engine::HEARTBEAT_EVERY);
@@ -1427,12 +1482,12 @@ fn run_serve(path: Option<PathBuf>) -> anyhow::Result<()> {
                             every.tick().await;
                             let root_tick = root_hb.clone();
                             let done = done_hb.load(std::sync::atomic::Ordering::Acquire);
+                            let restarts = restarts.clone();
                             let _ = tokio::task::spawn_blocking(move || {
                                 touch_serve_heartbeat(&root_tick);
-                                if done && daemon_pid(&root_tick).is_none() {
-                                    match spawn_daemon(&root_tick) {
-                                        Ok(()) => eprintln!("icode serve: watcher was gone — restarted it"),
-                                        Err(e) => eprintln!("icode serve: could not restart the watcher ({e})"),
+                                if done {
+                                    if let Ok(mut r) = restarts.lock() {
+                                        r.tick(&root_tick);
                                     }
                                 }
                             })
@@ -1450,7 +1505,7 @@ fn run_serve(path: Option<PathBuf>) -> anyhow::Result<()> {
                 // own first pass, and tools must keep waiting on a real one.
                 // `ICODE_NO_DAEMON` keeps the pass: then nothing else syncs the graph.
                 let live_watcher =
-                    if want_daemon && already_indexed { daemon_pid(&root) } else { None };
+                    if want_daemon && already_indexed { current_daemon(&root) } else { None };
                 if let Some(pid) = live_watcher {
                     // Trusting the watcher blindly is not enough: a watcher can be
                     // alive and still have missed events (a stopped process, a
@@ -1512,18 +1567,20 @@ fn run_serve(path: Option<PathBuf>) -> anyhow::Result<()> {
                         // Started after the pass, not alongside it: two writers on one
                         // SQLite file is a contention the sequential order avoids.
                         if want_daemon {
-                            match daemon_pid(&root_bg) {
+                            match current_daemon(&root_bg) {
                                 Some(pid) => {
                                     eprintln!("icode serve: watcher already running (pid {pid})")
                                 }
-                                None => match spawn_daemon(&root_bg) {
-                                    Ok(()) => {
-                                        eprintln!("icode serve: watcher started — the graph stays live")
+                                // Never fatal: a served snapshot is still useful. A
+                                // watcher that does not come up is retried by the
+                                // heartbeat tick, with backoff.
+                                None => match spawn_daemon(&root_bg).map_err(|e| e.to_string()).and_then(|sp| {
+                                    await_daemon_up(&root_bg, &sp, std::time::Duration::from_secs(10))
+                                }) {
+                                    Ok(pid) => {
+                                        eprintln!("icode serve: watcher started (pid {pid}) — the graph stays live")
                                     }
-                                    // Never fatal: a served snapshot is still useful.
-                                    Err(e) => {
-                                        eprintln!("icode serve: could not start the watcher ({e})")
-                                    }
+                                    Err(e) => eprintln!("icode serve: could not start the watcher ({e})"),
                                 },
                             }
                         }
@@ -1643,20 +1700,99 @@ fn run_web(path: PathBuf, port: u16) -> anyhow::Result<()> {
 /// the instant between locking and writing it): the caller then spawns a daemon
 /// that loses the lock race and exits, which is harmless.
 fn daemon_pid(root: &std::path::Path) -> Option<i32> {
+    daemon_info(root).map(|(pid, _)| pid)
+}
+
+/// [`daemon_pid`] plus the version the daemon wrote into its lock (`None` for a
+/// daemon from before versions were recorded).
+fn daemon_info(root: &std::path::Path) -> Option<(i32, Option<String>)> {
     if !icode_engine::DaemonLock::is_held(root) {
         return None;
     }
     for _ in 0..5 {
-        let pid = std::fs::read_to_string(root.join(".icode/daemon.lock"))
+        let parsed = std::fs::read_to_string(root.join(".icode/daemon.lock"))
             .ok()
-            .and_then(|s| s.trim().parse::<i32>().ok())
-            .filter(|pid| *pid > 0);
-        if pid.is_some() {
-            return pid;
+            .map(|s| icode_engine::parse_lock_file(&s));
+        if let Some((Some(pid), version)) = parsed {
+            return Some((pid, version));
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     None
+}
+
+/// `(major, minor, patch)` of a `x.y.z` version, `None` if it is not one.
+fn semver(v: &str) -> Option<(u64, u64, u64)> {
+    let mut it = v.trim().split(['.', '-', '+']).map(|p| p.parse::<u64>().ok());
+    Some((it.next()??, it.next()??, it.next()??))
+}
+
+/// Why the running daemon should be replaced by one from THIS binary, or `None`.
+///
+/// After an update `serve` used to trust the old daemon forever: the watcher kept
+/// running old code (old parsers, old grading) against a graph every new reader
+/// interpreted with new rules. A daemon is outdated when it records no version
+/// (it predates the field), an OLDER one, or its binary was replaced on disk.
+/// Never when this process is itself the stale one (its own binary is gone) or the
+/// daemon is newer — two generations of `serve` would otherwise take turns killing
+/// each other's daemon.
+fn daemon_outdated(
+    daemon_version: Option<&str>,
+    daemon_exe_deleted: bool,
+    self_exe_deleted: bool,
+    own_version: &str,
+) -> Option<String> {
+    if self_exe_deleted {
+        return None;
+    }
+    if daemon_exe_deleted {
+        return Some("its binary was replaced on disk".into());
+    }
+    match daemon_version {
+        None => Some(format!("it records no version (older than {own_version})")),
+        Some(v) => match (semver(v), semver(own_version)) {
+            (Some(theirs), Some(ours)) if theirs < ours => Some(format!("it is version {v}, this binary is {own_version}")),
+            _ => None,
+        },
+    }
+}
+
+/// Whether `/proc/<pid>/exe` (or our own, for `"self"`) names a deleted file.
+fn proc_exe_deleted(pid: &str) -> bool {
+    std::fs::read_link(format!("/proc/{pid}/exe"))
+        .map(|p| p.to_string_lossy().ends_with(" (deleted)"))
+        .unwrap_or(false)
+}
+
+/// The live daemon for `root` if it is current. An outdated one (see
+/// [`daemon_outdated`]) is asked to stop (SIGINT, as Ctrl-C) and, once its lock is
+/// released, `None` is returned so the caller starts a daemon from this binary. If
+/// it does not stop in time it is kept: an old watcher beats none.
+fn current_daemon(root: &std::path::Path) -> Option<i32> {
+    let (pid, version) = daemon_info(root)?;
+    let why = daemon_outdated(
+        version.as_deref(),
+        proc_exe_deleted(&pid.to_string()),
+        proc_exe_deleted("self"),
+        icode_engine::DAEMON_VERSION,
+    )?;
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    if !cmdline_is_icode(&cmdline) {
+        return Some(pid); // the lock's pid is not an icode process: do not signal it
+    }
+    eprintln!("icode serve: watcher pid {pid} is outdated ({why}) — replacing it");
+    // SAFETY: plain kill(2) on a pid we just verified is an icode process.
+    if unsafe { libc::kill(pid, libc::SIGINT) } != 0 {
+        return Some(pid);
+    }
+    for _ in 0..100 {
+        if !icode_engine::DaemonLock::is_held(root) {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    eprintln!("icode serve: outdated watcher pid {pid} did not stop within 10s — keeping it for now");
+    Some(pid)
 }
 
 /// True when `/proc/<pid>/stat` reports state `Z` (exited, not yet reaped).
@@ -1703,36 +1839,33 @@ fn cmdline_is_icode(cmdline: &[u8]) -> bool {
 /// Idempotent — the flock in the child decides who wins, so a double `start` is safe.
 fn run_daemon_start(path: &std::path::Path) -> anyhow::Result<()> {
     let root = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if let Some(pid) = daemon_pid(&root) {
+    if let Some(pid) = current_daemon(&root) {
         println!("daemon already running for {} (pid {pid})", root.display());
         return Ok(());
     }
-    spawn_daemon(&root)?;
+    let spawned = spawn_daemon(&root)?;
 
     // The child writes its PID into the lock file only once it has taken the flock, so
     // reading it immediately races and reports "not running" for a daemon that is in
     // fact starting. Wait briefly for it to appear rather than lie.
-    for _ in 0..50 {
-        if let Some(pid) = daemon_pid(&root) {
-            println!(
-                "daemon started for {} (pid {pid}) — logging to {}",
-                root.display(),
-                root.join(".icode/daemon.log").display()
-            );
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(40));
+    match await_daemon_up(&root, &spawned, std::time::Duration::from_secs(2)) {
+        Ok(pid) => println!(
+            "daemon started for {} (pid {pid}) — logging to {}",
+            root.display(),
+            root.join(".icode/daemon.log").display()
+        ),
+        Err(why) => println!(
+            "daemon for {} is not up ({why}) — check {}",
+            root.display(),
+            root.join(".icode/daemon.log").display()
+        ),
     }
-    println!(
-        "daemon spawned for {} but it has not taken the lock yet — check {}",
-        root.display(),
-        root.join(".icode/daemon.log").display()
-    );
     Ok(())
 }
 
-/// Size past which `daemon.log` is rotated when a new daemon is spawned.
-const DAEMON_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+/// Size past which `daemon.log` is rotated when a new daemon is spawned (the
+/// running daemon applies the same limit to itself).
+const DAEMON_LOG_MAX_BYTES: u64 = icode_engine::DAEMON_LOG_MAX_BYTES;
 
 /// If `path` is larger than `max` bytes, move it to `<path>.1` (replacing an older
 /// `.1`) so the next writer starts a fresh file. The daemon log used to be opened
@@ -1749,9 +1882,28 @@ fn rotate_log_if_larger(path: &std::path::Path, max: u64) {
     let _ = std::fs::rename(path, std::path::PathBuf::from(rotated));
 }
 
+/// A spawned daemon: its pid and, once it has exited, how.
+struct SpawnedDaemon {
+    pid: u32,
+    exit: Arc<std::sync::Mutex<Option<std::process::ExitStatus>>>,
+}
+
 /// Spawn `icode daemon run <root>` in its own session, logging to `.icode/daemon.log`.
-/// Best-effort and non-blocking: the caller does not wait on the child.
-fn spawn_daemon(root: &std::path::Path) -> anyhow::Result<()> {
+/// Non-blocking: the child is waited for on a reaper thread.
+///
+/// The `Child` used to be dropped unwaited, so a long-lived `serve` collected one
+/// zombie per watcher that exited (idle exit, crash, a lost lock race) — and with
+/// a restart every minute, one per minute. The reaper also records the exit in
+/// `daemon.log`, which is the only place a reason survives.
+fn spawn_daemon(root: &std::path::Path) -> anyhow::Result<SpawnedDaemon> {
+    let exe = resolve_icode_exe().ok_or_else(|| {
+        anyhow::anyhow!("no icode binary to launch (the running one was deleted and none is on PATH or in ~/.local/bin)")
+    })?;
+    spawn_daemon_with(&exe, root)
+}
+
+/// [`spawn_daemon`] with an explicit program (tests use a stand-in).
+fn spawn_daemon_with(exe: &std::path::Path, root: &std::path::Path) -> anyhow::Result<SpawnedDaemon> {
     use std::os::unix::process::CommandExt;
 
     let dir = root.join(".icode");
@@ -1764,7 +1916,7 @@ fn spawn_daemon(root: &std::path::Path) -> anyhow::Result<()> {
         .open(&log_path)?;
     let log_err = log.try_clone()?;
 
-    let mut cmd = std::process::Command::new(icode_exe_path());
+    let mut cmd = std::process::Command::new(exe);
     cmd.arg("daemon")
         .arg("run")
         .arg(root)
@@ -1780,15 +1932,124 @@ fn spawn_daemon(root: &std::path::Path) -> anyhow::Result<()> {
             Ok(())
         });
     }
-    cmd.spawn()?;
-    Ok(())
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    let exit = Arc::new(std::sync::Mutex::new(None));
+    let exit_rx = exit.clone();
+    let started = std::time::Instant::now();
+    std::thread::Builder::new().name("icode-daemon-reaper".into()).spawn(move || {
+        if let Ok(status) = child.wait() {
+            if let Ok(mut log) = std::fs::OpenOptions::new().append(true).open(&log_path) {
+                use std::io::Write;
+                let _ = writeln!(
+                    log,
+                    "icode: watcher pid {pid} exited ({status}) after {}s",
+                    started.elapsed().as_secs()
+                );
+            }
+            if let Ok(mut slot) = exit_rx.lock() {
+                *slot = Some(status);
+            }
+        }
+    })?;
+    Ok(SpawnedDaemon { pid, exit })
+}
+
+/// Wait up to `wait` for a spawned daemon to take its lock. `Err(reason)` when it
+/// exited first (with its status and the last line it logged) or never showed up.
+fn await_daemon_up(root: &std::path::Path, spawned: &SpawnedDaemon, wait: std::time::Duration) -> Result<i32, String> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        if let Some(pid) = daemon_pid(root) {
+            return Ok(pid);
+        }
+        let exited = spawned.exit.lock().ok().and_then(|s| *s);
+        if let Some(status) = exited {
+            // A rival that won the lock race also exits: that is success.
+            if let Some(pid) = daemon_pid(root) {
+                return Ok(pid);
+            }
+            return Err(format!("pid {} exited ({status}): {}", spawned.pid, last_daemon_log_line(root)));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("pid {} did not take the lock within {}s", spawned.pid, wait.as_secs()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// The last line the daemon wrote before the reaper's own exit note.
+fn last_daemon_log_line(root: &std::path::Path) -> String {
+    let text = std::fs::read_to_string(root.join(".icode/daemon.log")).unwrap_or_default();
+    text.lines()
+        .rev()
+        .find(|l| !l.trim().is_empty() && !l.starts_with("icode: watcher pid"))
+        .unwrap_or("(no log output)")
+        .chars()
+        .take(300)
+        .collect()
+}
+
+/// Delay before the next restart after `failures` consecutive failed ones: one
+/// heartbeat, doubling, capped at an hour. A watcher that cannot start (a broken
+/// tree, an unwritable `.icode`) used to be respawned every minute forever.
+fn restart_backoff(failures: u32) -> std::time::Duration {
+    let base = icode_engine::HEARTBEAT_EVERY.as_secs().max(1);
+    let secs = base.saturating_mul(1u64 << failures.saturating_sub(1).min(16));
+    std::time::Duration::from_secs(secs.min(3600))
+}
+
+/// Restart bookkeeping for one serve's watcher.
+#[derive(Default)]
+struct WatcherRestarts {
+    failures: u32,
+    next_try: Option<std::time::Instant>,
+}
+
+impl WatcherRestarts {
+    /// Restart the watcher if it is gone and the backoff allows; logs the outcome.
+    fn tick(&mut self, root: &std::path::Path) {
+        if current_daemon(root).is_some() {
+            self.failures = 0;
+            self.next_try = None;
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self.next_try.is_some_and(|t| now < t) {
+            return;
+        }
+        let outcome = spawn_daemon(root)
+            .map_err(|e| e.to_string())
+            .and_then(|sp| await_daemon_up(root, &sp, std::time::Duration::from_secs(10)));
+        match outcome {
+            Ok(pid) => {
+                eprintln!("icode serve: watcher was gone — restarted it (pid {pid})");
+                self.failures = 0;
+                self.next_try = None;
+            }
+            Err(why) => {
+                self.failures += 1;
+                let wait = restart_backoff(self.failures);
+                self.next_try = Some(now + wait);
+                eprintln!(
+                    "icode serve: could not restart the watcher ({why}); attempt {}, next in {}s",
+                    self.failures,
+                    wait.as_secs()
+                );
+            }
+        }
+    }
 }
 
 /// `icode daemon status <path>`.
 fn run_daemon_status(path: &std::path::Path) -> anyhow::Result<()> {
     let root = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    match daemon_pid(&root) {
-        Some(pid) => println!("daemon RUNNING for {} (pid {pid})", root.display()),
+    match daemon_info(&root) {
+        Some((pid, version)) => println!(
+            "daemon RUNNING for {} (pid {pid}, version {})",
+            root.display(),
+            version.as_deref().unwrap_or("unknown")
+        ),
         None => println!("no daemon for {} — the graph is only as fresh as the last index", root.display()),
     }
     Ok(())
@@ -2597,7 +2858,8 @@ fn hook_settings_json() -> String {
 #[cfg(test)]
 mod derivation_tests {
     use super::{
-        canonical_root, cmdline_is_icode, existing_root, find_repo_top, git_root_basename, hook_project,
+        await_daemon_up, canonical_root, cmdline_is_icode, daemon_outdated, exe_candidates, existing_root, is_zombie,
+        restart_backoff, semver, spawn_daemon_with, find_repo_top, git_root_basename, hook_project,
         is_throwaway_dir, proc_state, resolve_serve_root, unindexable_root,
     };
     use std::path::{Path, PathBuf};
@@ -2809,6 +3071,66 @@ mod derivation_tests {
     fn a_missing_path_is_passed_through_unchanged() {
         let missing = PathBuf::from("/definitely/not/here/12345");
         assert_eq!(canonical_root(missing.clone()), missing);
+    }
+
+    #[test]
+    fn a_deleted_running_binary_resolves_to_its_replacement() {
+        let c = exe_candidates(
+            Some(PathBuf::from("/opt/bin/icode (deleted)")),
+            None,
+            Some(PathBuf::from("/usr/bin/icode")),
+            Some(PathBuf::from("/home/u/.local/bin/icode")),
+        );
+        assert_eq!(
+            c,
+            vec![
+                PathBuf::from("/opt/bin/icode"),
+                PathBuf::from("/usr/bin/icode"),
+                PathBuf::from("/home/u/.local/bin/icode")
+            ]
+        );
+        let c = exe_candidates(Some(PathBuf::from("/opt/bin/icode")), None, None, None);
+        assert_eq!(c, vec![PathBuf::from("/opt/bin/icode")]);
+    }
+
+    #[test]
+    fn watcher_restarts_back_off_exponentially_to_an_hour() {
+        assert_eq!(restart_backoff(1).as_secs(), 60);
+        assert_eq!(restart_backoff(2).as_secs(), 120);
+        assert_eq!(restart_backoff(3).as_secs(), 240);
+        assert_eq!(restart_backoff(10).as_secs(), 3600);
+        assert_eq!(restart_backoff(u32::MAX).as_secs(), 3600);
+    }
+
+    /// Defect: the spawned daemon's `Child` was never waited for, so every exit
+    /// left a zombie in the long-lived serve.
+    #[test]
+    fn an_exited_daemon_is_reaped_and_its_failure_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("gone");
+        std::fs::create_dir_all(root.join(".icode")).unwrap();
+        // A stand-in daemon that exits at once with a failure, as one that cannot
+        // open its tree does. (Never the test binary itself: it would read
+        // `daemon run <root>` as test filters.)
+        let sp = spawn_daemon_with(std::path::Path::new("false"), &root).expect("spawn");
+        let why = await_daemon_up(&root, &sp, std::time::Duration::from_secs(20)).expect_err("cannot come up");
+        assert!(why.contains("exited"), "{why}");
+        // Reaped: no zombie is left behind under our pid.
+        assert!(!is_zombie(sp.pid as i32), "the exited daemon must be reaped");
+        let log = std::fs::read_to_string(root.join(".icode/daemon.log")).unwrap();
+        assert!(log.contains(&format!("watcher pid {} exited", sp.pid)), "{log}");
+    }
+
+    #[test]
+    fn only_an_older_or_replaced_daemon_is_outdated() {
+        assert!(daemon_outdated(Some("0.5.1"), false, false, "0.5.2").is_some());
+        assert!(daemon_outdated(None, false, false, "0.5.2").is_some(), "pre-version daemon");
+        assert!(daemon_outdated(Some("0.5.2"), true, false, "0.5.2").is_some(), "binary replaced");
+        assert!(daemon_outdated(Some("0.5.2"), false, false, "0.5.2").is_none());
+        assert!(daemon_outdated(Some("0.6.0"), false, false, "0.5.2").is_none(), "never downgrade");
+        assert!(daemon_outdated(Some("0.5.1"), true, true, "0.5.2").is_none(), "a stale serve judges nothing");
+        assert!(daemon_outdated(Some("garbage"), false, false, "0.5.2").is_none());
+        assert_eq!(semver("0.10.3"), Some((0, 10, 3)));
     }
 
     #[test]

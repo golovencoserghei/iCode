@@ -250,3 +250,57 @@ fn parallel_index_is_deterministic() {
     assert_eq!(snaps[0].0 .0, 8, "8 files indexed");
     assert!(snaps[0].0 .1 >= 24, "at least 24 functions (f/helper/go per module)");
 }
+
+/// A pass that ran to the end stamps the store; one that never did leaves no
+/// stamp even though rows exist — `serve` must not mistake that fragment for a
+/// finished graph.
+#[test]
+fn only_a_finished_pass_stamps_the_index_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/a.rs"), "pub fn a() { b(); }\n").unwrap();
+    fs::write(root.join("src/b.rs"), "pub fn b() {}\n").unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let store = SqliteCodeStore::open(&root).unwrap();
+
+    // A first pass that was killed after writing one file: rows, no stamp.
+    icode_engine::index_one_file(&root.join("src/a.rs"), &store, &root).unwrap();
+    assert!(store.stats().unwrap().files > 0);
+    assert!(!store.index_complete(), "a partial first pass must not read as complete");
+
+    index_path(&root, &store).unwrap();
+    assert!(store.index_complete());
+    drop(store);
+    assert!(SqliteCodeStore::open(&root).unwrap().index_complete(), "the stamp is persisted");
+}
+
+/// Defect: a directory the walk could not read (EACCES, or gone mid-checkout)
+/// looked like a mass deletion and purged its files from the graph.
+#[test]
+fn files_under_an_unreadable_directory_are_not_purged() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root reads anything
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    fs::create_dir_all(root.join("locked")).unwrap();
+    fs::write(root.join("locked/a.rs"), "pub fn kept() {}\n").unwrap();
+    fs::write(root.join("b.rs"), "pub fn other() {}\n").unwrap();
+    let store = SqliteCodeStore::open(&root).unwrap();
+    index_path(&root, &store).unwrap();
+    assert_eq!(store.stats().unwrap().files, 2);
+
+    fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+    let s1 = index_path(&root, &store);
+    let s2 = icode_engine::reconcile_by_stat(&root, &store, &root);
+    fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(s1.unwrap().files_deleted, 0, "index_path purged an unreadable dir");
+    assert_eq!(s2.unwrap().files_deleted, 0, "reconcile purged an unreadable dir");
+    assert_eq!(store.stats().unwrap().files, 2);
+
+    // A real deletion is still a deletion.
+    fs::remove_dir_all(root.join("locked")).unwrap();
+    assert_eq!(index_path(&root, &store).unwrap().files_deleted, 1);
+}
