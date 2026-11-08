@@ -845,11 +845,28 @@ fn is_linked_worktree_dir(dir: &Path) -> bool {
         return false;
     };
     let gitdir = Path::new(gitdir.trim());
-    gitdir.file_name().is_some()
-        && gitdir
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|n| n == "worktrees")
+    let Some(parent) = gitdir.file_name().and(gitdir.parent()) else {
+        return false;
+    };
+    if parent.file_name().is_none_or(|n| n != "worktrees") {
+        return false;
+    }
+    // `…/worktrees/<name>` alone is not enough: a SUBMODULE whose name starts with
+    // `worktrees/` lives at `.git/modules/worktrees/<name>`. When the gitdir is on
+    // disk git itself settles it — a linked worktree's gitdir has a `commondir`
+    // file, a submodule's does not (this also keeps worktrees OF a submodule,
+    // `.git/modules/<sub>/worktrees/<name>`, recognised). Otherwise fall back to the
+    // shape: the `worktrees` directory must sit right in a git dir (`.git`, or a
+    // bare `<repo>.git`).
+    let on_disk = if gitdir.is_absolute() { gitdir.to_path_buf() } else { dir.join(gitdir) };
+    if on_disk.is_dir() {
+        return on_disk.join("commondir").is_file();
+    }
+    parent
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == ".git" || n.ends_with(".git"))
 }
 
 /// Whether the changed `path` lies inside a linked worktree below `root` — the
@@ -1080,7 +1097,25 @@ mod exclude_tests {
         git_file(&root.join("lib2"), "/repo/.git/worktrees/wt/modules/lib2");
         src(&root.join("lib2"), "lib2.rs");
 
-        assert_eq!(walked(root), vec!["lib2/lib2.rs", "main.rs", "nested/inner.rs", "vendored/sub.rs"]);
+        // A submodule NAMED `worktrees/…`: its gitdir is `.git/modules/worktrees/x`.
+        std::fs::create_dir_all(root.join(".git/modules/worktrees/x")).unwrap();
+        git_file(&root.join("x"), "../.git/modules/worktrees/x");
+        src(&root.join("x"), "x.rs");
+        // Same shape, gitdir not on disk: decided by the path alone.
+        git_file(&root.join("y"), "/repo/.git/modules/worktrees/y");
+        src(&root.join("y"), "y.rs");
+        // A real linked worktree OF a submodule (its gitdir has `commondir`): skipped.
+        std::fs::create_dir_all(root.join(".git/modules/sub/worktrees/w")).unwrap();
+        std::fs::write(root.join(".git/modules/sub/worktrees/w/commondir"), "../..\n").unwrap();
+        git_file(&root.join("w"), "../.git/modules/sub/worktrees/w");
+        src(&root.join("w"), "w.rs");
+        // The main worktree's gitdir is on disk too: needs `commondir` to count.
+        std::fs::write(root.join(".git/worktrees/wt/commondir"), "../..\n").unwrap();
+
+        assert_eq!(
+            walked(root),
+            vec!["lib2/lib2.rs", "main.rs", "nested/inner.rs", "vendored/sub.rs", "x/x.rs", "y/y.rs"]
+        );
 
         // The daemon's per-event form agrees, including for a deleted path.
         assert!(is_in_linked_worktree(root, &root.join("wt/dup.rs")));
