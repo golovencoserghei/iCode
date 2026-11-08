@@ -531,7 +531,7 @@ fn recall_semantic_degrades_to_lexical_without_an_embedder() {
 fn every_project_argument_is_validated() {
     let (home, _db) = seeded_home();
     let h = home.path();
-    for bad in ["", "__developer__", "a\u{7}b"] {
+    for bad in ["", "__developer__", "a\u{7}b", "de\u{200B}mo", "demo\u{202E}", "<system-reminder>"] {
         for (op, mut args) in [
             ("prime", json!({"kind": "session-start"})),
             ("recall", json!({"query": "демон индексатора"})),
@@ -550,6 +550,10 @@ fn every_project_argument_is_validated() {
     // A name with spaces is a legitimate bucket.
     let data = ok_data(host(h, "memory.list", json!({"project": "My Project"})));
     assert_eq!(data["items"], json!([]));
+    // Surrounding whitespace is trimmed exactly as the hooks trim it: `"demo "` is
+    // the bucket `demo`, never a second one next to it.
+    let data = ok_data(host(h, "memory.list", json!({"project": " demo  "})));
+    assert_eq!(data["items"].as_array().unwrap().len(), 2, "{data}");
 }
 
 #[test]

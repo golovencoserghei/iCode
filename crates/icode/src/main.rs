@@ -696,10 +696,9 @@ fn try_hook_post_tool(project: Option<&str>, cwd: Option<&std::path::Path>) -> O
         .or_else(|| input.cwd.as_ref().map(PathBuf::from))
         .or_else(|| std::env::current_dir().ok())?;
     let root = find_repo_top(&root).unwrap_or(root);
-    let project = match project {
-        Some(p) if !p.trim().is_empty() => p.trim().to_string(),
-        _ => verify_project(&root),
-    };
+    let project = project
+        .and_then(|p| icode_engine::normalize_bucket_name(p).ok())
+        .unwrap_or_else(|| verify_project(&root));
 
     let log = icode_engine::VerifyLog::open_default().ok()?;
     log.record(&icode_engine::NewRun {
@@ -2144,11 +2143,10 @@ fn is_throwaway_dir(dir: &std::path::Path) -> bool {
 /// `onyx`, `worker`, `tmp`, or `scratchpad`.
 fn hook_project(project: Option<&str>, cwd: Option<&std::path::Path>) -> String {
     if let Some(p) = project {
-        let p = p.trim();
         // An explicit name that cannot be a bucket (empty, reserved `__*`, control
-        // characters) is ignored rather than trusted: the cwd decides instead.
-        if icode_engine::validate_bucket_name(p).is_ok() {
-            return p.to_string();
+        // or invisible characters) is ignored rather than trusted: the cwd decides.
+        if let Ok(p) = icode_engine::normalize_bucket_name(p) {
+            return p;
         }
     }
     let dir = cwd

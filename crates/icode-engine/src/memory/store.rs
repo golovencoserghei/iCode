@@ -1129,22 +1129,12 @@ pub struct RenameReport {
     pub registry_moved: bool,
 }
 
-/// A project name that can be used as a rename target: a valid bucket name
-/// ([`super::validate_bucket_name`]: non-empty, not `__*`, no control characters)
-/// that additionally has no path separators or whitespace.
+/// A project name that can be used as a rename target: exactly the bucket rule
+/// ([`super::validate_bucket_name`]) every other entry point applies, so a bucket
+/// the hooks or the host can create can also be renamed, and nothing else can.
 pub fn validate_project_name(name: &str) -> Result<()> {
-    if name.is_empty()
-        || name.contains(['/', '\\'])
-        || name.chars().any(char::is_whitespace)
-        || is_reserved_project(name)
-        || super::validate_bucket_name(name).is_err()
-    {
-        return Err(Error::Store(format!(
-            "invalid project name {name:?}: must be non-empty, without slashes or whitespace, \
-             and not start with `__`"
-        )));
-    }
-    Ok(())
+    super::validate_bucket_name(name)
+        .map_err(|m| Error::Store(format!("invalid project name {name:?}: {m}")))
 }
 
 impl SqliteMemoryStore {

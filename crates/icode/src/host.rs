@@ -230,11 +230,12 @@ fn project_arg(args: &Map<String, Value>) -> Result<String, HostError> {
     check_project(p)
 }
 
-/// The bucket rule ([`icode_engine::validate_bucket_name`]): not empty, not in
-/// the reserved `__*` namespace, no control characters.
+/// The shared bucket rule ([`icode_engine::normalize_bucket_name`]): trimmed,
+/// then not empty, not in the reserved `__*` namespace, no control, invisible or
+/// bidi characters — the same rule the hooks apply, so `"Victim "` from the host
+/// and `Victim` from a hook are one bucket.
 fn check_project(p: &str) -> Result<String, HostError> {
-    icode_engine::validate_bucket_name(p).map_err(|m| fail("bad_project", m))?;
-    Ok(p.to_string())
+    icode_engine::normalize_bucket_name(p).map_err(|m| fail("bad_project", m))
 }
 
 fn id_arg(args: &Map<String, Value>) -> Result<MemoryId, HostError> {
