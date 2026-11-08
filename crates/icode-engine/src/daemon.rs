@@ -631,6 +631,19 @@ fn normalise_under_root(root: &Path, raw: &Path) -> PathBuf {
 
 // ──────────────────────────── PID-lock ────────────────────────────
 
+/// The version a daemon writes into its lock file (second line).
+pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// `(pid, version)` out of a `daemon.lock`'s contents: the pid on the first line,
+/// the version on the second. Lock files written before the version was recorded
+/// hold only the pid, so the version is `None` there.
+pub fn parse_lock_file(contents: &str) -> (Option<i32>, Option<String>) {
+    let mut lines = contents.lines().map(str::trim);
+    let pid = lines.next().and_then(|l| l.parse::<i32>().ok()).filter(|p| *p > 0);
+    let version = lines.next().filter(|v| !v.is_empty()).map(str::to_string);
+    (pid, version)
+}
+
 /// Single-writer guard over `<root>/.icode/daemon.lock`.
 ///
 /// Mechanism: an advisory **exclusive** `flock(LOCK_EX | LOCK_NB)` on the lock
@@ -686,9 +699,7 @@ impl DaemonLock {
         if rc != 0 {
             let err = std::io::Error::last_os_error();
             // Read the holder's PID (best-effort) for a friendly message.
-            let holder = std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|s| s.trim().parse::<i32>().ok());
+            let holder = std::fs::read_to_string(&path).ok().and_then(|s| parse_lock_file(&s).0);
             // SAFETY: closing our own fd; we error out right after.
             unsafe { libc::close(fd) };
             return match holder {
@@ -701,13 +712,15 @@ impl DaemonLock {
             };
         }
 
-        // We own the lock — stamp our PID for the next contender's message.
-        // Truncate first so a shorter PID can't leave stale trailing bytes.
+        // We own the lock — stamp our PID (for the next contender's message and
+        // `daemon stop`) and our version (so a `serve` from a newer binary can tell
+        // this daemon is outdated and replace it). Truncate first so a shorter
+        // content can't leave stale trailing bytes.
         // SAFETY: `fd` is valid and we hold the lock.
         unsafe {
             libc::ftruncate(fd, 0);
         }
-        let _ = std::fs::write(&path, format!("{}\n", std::process::id()));
+        let _ = std::fs::write(&path, format!("{}\n{}\n", std::process::id(), DAEMON_VERSION));
 
         Ok(Self { fd, path })
     }
