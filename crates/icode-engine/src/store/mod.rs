@@ -9,6 +9,7 @@
 //! `Send + Sync`, so the connection is guarded by a `Mutex`. Single-writer SQLite
 //! makes this the correct serialization point anyway.
 
+mod open;
 mod schema;
 mod subsystems;
 mod vector;
@@ -24,6 +25,8 @@ use icode_core::traits::{CodeReadStore, CodeWriteStore};
 use regex::Regex;
 use rusqlite::Connection;
 
+pub(crate) use open::enable_wal;
+pub use open::is_busy_error;
 pub use vector::Vec0Index;
 
 /// Schema generation. Bumped whenever the on-disk layout changes incompatibly;
@@ -275,8 +278,10 @@ impl SqliteCodeStore {
             std::fs::create_dir_all(parent).map_err(|e| Error::Io(e.to_string()))?;
         }
         let conn = Connection::open(&path).map_err(store_err)?;
-        conn.pragma_update(None, "journal_mode", "WAL").map_err(store_err)?;
+        // Wait on a busy db BEFORE the first statement that needs a lock (see
+        // `from_conn`), and retry the WAL switch, which ignores the busy handler.
         conn.busy_timeout(std::time::Duration::from_millis(5_000)).map_err(store_err)?;
+        open::enable_wal(&conn, std::time::Duration::from_millis(5_000))?;
         conn.execute_batch(DDL).map_err(store_err)?;
         let cache = Arc::new(Mutex::new(conn));
         // Fold this project's local cache into the shared one (once) so chunks
@@ -1704,21 +1709,31 @@ impl SqliteCodeStore {
     /// connection (dropped before the caller may delete the file).
     fn db_is_current(db_path: &Path) -> Result<bool> {
         let conn = Connection::open(db_path).map_err(store_err)?;
+        conn.busy_timeout(std::time::Duration::from_millis(5_000)).map_err(store_err)?;
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(store_err)?;
         Ok(v == SCHEMA_VERSION)
     }
 
-    fn from_conn(conn: Connection) -> Result<Self> {
-        conn.pragma_update(None, "journal_mode", "WAL").map_err(store_err)?;
-        conn.pragma_update(None, "foreign_keys", "ON").map_err(store_err)?;
+    fn from_conn(mut conn: Connection) -> Result<Self> {
+        // Every multi-statement write takes the write lock at BEGIN. A DEFERRED
+        // transaction starts as a reader and upgrades at its first write; when
+        // another process committed in between, SQLite answers SQLITE_BUSY at once
+        // (the snapshot is stale — waiting cannot help), which bypasses the busy
+        // timeout: parallel `icode index` runs failed "database is locked" that way.
+        conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
         // Multiple processes share one `.icode/index.db` (daemon writes the graph;
         // `serve`/`web` now write vectors on-demand). WAL allows one writer at a
         // time; without a busy timeout a concurrent writer fails fast with
         // SQLITE_BUSY. Wait briefly instead so cross-process writes serialise
-        // cleanly rather than erroring.
+        // cleanly rather than erroring. FIRST, before any statement that takes a
+        // lock: with the WAL switch ahead of it, 2-3 of 4 parallel first opens
+        // failed "database is locked" without waiting at all.
         conn.busy_timeout(std::time::Duration::from_millis(5_000)).map_err(store_err)?;
+        // The journal-mode change does not go through the busy handler; retry it.
+        open::enable_wal(&conn, std::time::Duration::from_millis(5_000))?;
+        conn.pragma_update(None, "foreign_keys", "ON").map_err(store_err)?;
 
         // ── Performance PRAGMAs (Wave 2) ──────────────────────────────────────
         // Under WAL the journal default is `synchronous=FULL`, which fsyncs on

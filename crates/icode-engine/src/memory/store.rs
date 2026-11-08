@@ -234,15 +234,17 @@ impl SqliteMemoryStore {
         }
 
         let conn = Connection::open(&path).map_err(store_err)?;
-        conn.pragma_update(None, "journal_mode", "WAL").map_err(store_err)?;
-        conn.pragma_update(None, "foreign_keys", "ON").map_err(store_err)?;
         // Inter-process write contention guard: the central db is shared by the
         // daemon and any number of CLI/MCP sessions. WAL lets readers proceed
         // during a writer, but two writers still serialize on the db lock — wait
-        // up to 5s for it instead of failing fast with SQLITE_BUSY. (In-process
+        // up to `busy_ms` for it instead of failing fast with SQLITE_BUSY. (In-process
         // the `Mutex<Connection>` already serializes; this is the cross-process
-        // belt-and-braces.)
+        // belt-and-braces.) Set FIRST: the WAL switch below used to run without
+        // it, so parallel first opens failed "database is locked" at once.
         conn.pragma_update(None, "busy_timeout", busy_ms as i64).map_err(store_err)?;
+        // The journal-mode change bypasses the busy handler; retry it instead.
+        crate::store::enable_wal(&conn, std::time::Duration::from_millis(busy_ms))?;
+        conn.pragma_update(None, "foreign_keys", "ON").map_err(store_err)?;
 
         // Guard the schema generation. A FRESH db reports user_version 0 → stamp
         // it. A db at the current version is fine. Any OTHER version is an

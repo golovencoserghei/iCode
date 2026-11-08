@@ -50,7 +50,7 @@ pub use pretool::{
 };
 pub use recall::{code_to_memory, recall, why_this_exists};
 pub use search::{find_similar, hybrid_search, rrf_fuse, semantic_search, RRF_K};
-pub use store::{DefinitionSite, SqliteCodeStore, Vec0Index};
+pub use store::{is_busy_error, DefinitionSite, SqliteCodeStore, Vec0Index};
 pub use verdict::{check_exists, ExistScope};
 pub use vault::{Vault, VaultEntry};
 pub use verify::hook::{
