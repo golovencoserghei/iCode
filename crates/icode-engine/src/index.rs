@@ -333,6 +333,7 @@ pub fn index_path(root: &Path, store: &SqliteCodeStore) -> Result<IndexStats> {
     // of trusting it as a finished index.
     if !store.index_complete() {
         store.mark_index_complete()?;
+        store.checkpoint_truncate(); // the stamp is a write too: leave no WAL behind
     }
     Ok(stats)
 }
