@@ -57,6 +57,9 @@ clap = { version = "4", features = ["derive"] }
 rayon = "1"
 walkdir = "2"
 globset = "0.4"
+# .gitignore-aware walk (the ripgrep walker): generated / vendored trees the repo
+# itself ignores are not the project's source.
+ignore = "0.4"
 # file-watching (live daemon: notify + debounced batch). debouncer-full re-exports
 # the matching `notify` so events arrive coalesced (rename pairs, write storms).
 notify = "8"

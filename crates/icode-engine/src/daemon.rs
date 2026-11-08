@@ -42,7 +42,8 @@ use notify::{EventKind, RecursiveMode};
 use notify_debouncer_full::{new_debouncer, DebounceEventResult};
 
 use crate::index::{
-    delete_one_file_noting, error_fingerprint, index_one_file_noting, index_path, is_excluded_below, is_in_linked_worktree,
+    delete_one_file_noting, error_fingerprint, index_one_file_noting, index_path, is_excluded_below, is_gitignored_below,
+    is_in_linked_worktree,
     is_supported_source, reconcile_by_stat,
 };
 use crate::store::SqliteCodeStore;
@@ -319,6 +320,29 @@ fn process_batch(root: &Path, store: &SqliteCodeStore, mut paths: Vec<PathBuf>) 
         // the part of the path BELOW the root, as the walk does: a project that
         // lives inside `~/.cache` or `…/build/` must still get its events.
         if is_excluded_below(root, &path) || is_in_linked_worktree(root, &path) {
+            continue;
+        }
+
+        // A `.gitignore` edit changes WHICH files belong to the tree: reconcile the
+        // directory it governs (the walk applies the new rules — newly ignored files
+        // leave the index, newly un-ignored ones join it).
+        if path.file_name().is_some_and(|n| n == ".gitignore") {
+            let dir = path.parent().unwrap_or(root);
+            match reconcile_by_stat(root, store, dir) {
+                Ok(s) => {
+                    if s.files_indexed + s.files_deleted > 0 {
+                        relevant = true;
+                        reindexed += s.files_indexed;
+                        deleted += s.files_deleted;
+                    }
+                }
+                Err(e) => log(&format!("daemon: .gitignore sync failed {} ({e})", dir.display())),
+            }
+            continue;
+        }
+        // What git ignores (a bundler's output, vendored references) the walk skips,
+        // so its events must not bring it back.
+        if is_gitignored_below(root, &path) {
             continue;
         }
 

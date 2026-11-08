@@ -12,7 +12,6 @@ use icode_core::model::{Call, ClassDef, CodeChunk, FileRecord, FunctionDef, Impo
 use icode_core::traits::{CodeReadStore, CodeWriteStore};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
-use walkdir::WalkDir;
 
 use crate::chunk::chunks_for_file;
 use crate::parse::{
@@ -149,20 +148,107 @@ const EXCLUDED_DIRS: &[&str] = &[
 /// caller comparing against the `files` table must compare on the same string form
 /// the indexer stored (the indexer stores `path.to_string_lossy()` of this path).
 pub fn walk_source_files(root: &Path) -> Vec<std::path::PathBuf> {
-    WalkDir::new(root)
-        .into_iter()
-        .filter_entry(|e| {
+    let walk_root = root.to_path_buf();
+    let mut builder = ignore::WalkBuilder::new(root);
+    builder
+        // Only git's own rules — `.gitignore` (nested, and in parents of the root up
+        // to the repo), `.git/info/exclude` — and only inside a git repository
+        // (`require_git`): a tree outside git is walked exactly as before. Hidden
+        // files stay in (the old walk had no hidden filter); the user-global
+        // excludes file is not read, so the index does not depend on the machine.
+        .standard_filters(false)
+        .git_ignore(true)
+        .git_exclude(true)
+        .parents(true)
+        .require_git(true)
+        .filter_entry(move |e| {
             // The walk root itself is never excluded, whatever it is named: only
             // directories BELOW it are matched (a project checked out as `…/build`
             // is still a project).
+            let is_dir = e.file_type().is_some_and(|t| t.is_dir());
             !(e.depth() > 0 && is_excluded_dir(e.path()))
-                && !(e.depth() > 0 && e.file_type().is_dir() && is_linked_worktree_below(root, e.path()))
-        })
+                && !(e.depth() > 0 && is_dir && is_linked_worktree_below(&walk_root, e.path()))
+        });
+    builder
+        .build()
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
         .map(|e| e.into_path())
         .filter(|p| language_for(p).is_some())
         .collect()
+}
+
+/// Whether `path` (below `root`) is ignored by git — the per-event form of the
+/// `.gitignore` rule [`walk_source_files`] applies, for the daemon and anything
+/// else that sees one path at a time. Works for a path that no longer exists.
+///
+/// Mirrors git: every `.gitignore` from the repository top down to the path's
+/// directory plus `.git/info/exclude`, the deepest matching rule wins, and a path
+/// inside an ignored directory is ignored whatever a deeper rule says. `false` when
+/// `root` is not inside a git repository (nothing is ignored there, as before).
+pub fn is_gitignored_below(root: &Path, path: &Path) -> bool {
+    use ignore::gitignore::{Gitignore, GitignoreBuilder};
+    use ignore::Match;
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    if rel.as_os_str().is_empty() {
+        return false;
+    }
+    let Some(top) = root.ancestors().find(|a| a.join(".git").exists()) else {
+        return false;
+    };
+    let load = |dir: &Path, file: &Path| -> Option<Gitignore> {
+        if !file.is_file() {
+            return None;
+        }
+        let mut b = GitignoreBuilder::new(dir);
+        b.add(file);
+        b.build().ok().filter(|g| !g.is_empty())
+    };
+    // Matchers from the shallowest directory down; `exclude` is below them all.
+    let mut matchers: Vec<(std::path::PathBuf, Gitignore)> = Vec::new();
+    let exclude = load(top, &top.join(".git/info/exclude"));
+    let mut dir = top.to_path_buf();
+    let mut chain: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(up) = root.strip_prefix(top) {
+        for c in up.components().chain(rel.components()) {
+            chain.push(dir.clone());
+            dir.push(c);
+        }
+    }
+    // `chain` = every directory from `top` to the path's parent; `dir` = the path.
+    for d in &chain {
+        if let Some(g) = load(d, &d.join(".gitignore")) {
+            matchers.push((d.clone(), g));
+        }
+    }
+    // Every prefix from the root's first child down to the path itself.
+    let mut prefix = root.to_path_buf();
+    let n = rel.components().count();
+    for (i, c) in rel.components().enumerate() {
+        prefix.push(c);
+        let is_dir = i + 1 < n || prefix.is_dir();
+        let mut decided = Match::None;
+        for (d, g) in matchers.iter().rev() {
+            if !prefix.starts_with(d) || prefix == *d {
+                continue;
+            }
+            decided = g.matched(&prefix, is_dir).map(|_| ());
+            if !decided.is_none() {
+                break;
+            }
+        }
+        if decided.is_none() {
+            if let Some(g) = &exclude {
+                decided = g.matched(&prefix, is_dir).map(|_| ());
+            }
+        }
+        if decided.is_ignore() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Walk `root` recursively and bring the index into lock-step with disk — an
