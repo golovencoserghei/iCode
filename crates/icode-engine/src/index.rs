@@ -183,8 +183,17 @@ pub fn walk_source_files_reporting(root: &Path) -> (Vec<std::path::PathBuf>, Vec
         .filter_map(|e| match e {
             Ok(e) => Some(e),
             Err(err) => {
-                tracing::warn!("index: walk error ({err}) — files below it are kept as they are");
-                failed.push(walk_error_path(&err).unwrap_or(root).to_path_buf());
+                match walk_error_path(&err) {
+                    Some(path) => {
+                        tracing::warn!("index: walk error ({err}) — files below it are kept as they are");
+                        failed.push(path.to_path_buf());
+                    }
+                    // An error that names no path cannot say which files it hid.
+                    // Treating it as the ROOT (as before) let one such error — a
+                    // stray I/O error, an unattributed loop — block every deletion
+                    // in the tree; it is logged and skipped instead.
+                    None => tracing::warn!("index: walk error without a path ({err}) — skipped"),
+                }
                 None
             }
         })
@@ -201,7 +210,28 @@ fn walk_error_path(err: &ignore::Error) -> Option<&Path> {
         ignore::Error::WithPath { path, .. } => Some(path),
         ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => walk_error_path(err),
         ignore::Error::Partial(errs) => errs.iter().find_map(walk_error_path),
+        // A symlink loop is about the link that closes it.
+        ignore::Error::Loop { child, .. } => Some(child),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod walk_error_tests {
+    use super::walk_error_path;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn only_errors_that_name_a_path_protect_files() {
+        let io = || ignore::Error::Io(std::io::Error::other("boom"));
+        assert_eq!(walk_error_path(&io()), None, "a pathless error protects nothing");
+        let with = ignore::Error::WithPath { path: PathBuf::from("/r/a"), err: Box::new(io()) };
+        assert_eq!(walk_error_path(&with), Some(Path::new("/r/a")));
+        let deep = ignore::Error::WithDepth { depth: 2, err: Box::new(with) };
+        assert_eq!(walk_error_path(&deep), Some(Path::new("/r/a")));
+        let lp = ignore::Error::Loop { ancestor: PathBuf::from("/r"), child: PathBuf::from("/r/x/link") };
+        assert_eq!(walk_error_path(&lp), Some(Path::new("/r/x/link")));
+        assert_eq!(walk_error_path(&ignore::Error::Partial(vec![io()])), None);
     }
 }
 
