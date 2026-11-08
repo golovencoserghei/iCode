@@ -2632,22 +2632,54 @@ fn bucket_seeds(store: &icode_engine::SqliteMemoryStore, name: &str) -> Vec<Stri
     vec![root.to_string_lossy().into_owned()]
 }
 
+/// How long a hook waits for the write lock to RECORD a binding. The decision
+/// never depends on that write succeeding, so the wait is short.
+const BIND_WRITE_BUSY_MS: u64 = 50;
+
 /// Decide `declared` against `store`'s bindings, binding on first use. Only a
 /// derived name (marker / basename / worktree) is checked.
+///
+/// The decision is made from READS (no write transaction: a WAL reader never
+/// waits behind a writer, and a read-only db still answers):
+///
+/// * the root is bound → trusted;
+/// * no root bound yet → first use: adopted (with the registry root);
+/// * otherwise → foreign: its own `<name>@<hash>` bucket.
+///
+/// Only then is the binding written, with a short busy timeout. A failed write
+/// changes nothing about the decision: a db error must never turn a bound
+/// root into an isolated shard (only a failed READ fails closed).
 fn bind_bucket(store: &icode_engine::SqliteMemoryStore, mut b: TrustedBucket) -> TrustedBucket {
     let Some(root) = b.root.clone() else {
         return b;
     };
     let root_s = root.to_string_lossy().into_owned();
-    let seeds = bucket_seeds(store, &b.declared);
-    let trust = match store.check_root_binding(&b.declared, &root_s, &seeds) {
-        Ok(icode_engine::RootBinding::FirstUse) => Trust::FirstUse,
-        Ok(icode_engine::RootBinding::Bound) => Trust::Bound,
-        Ok(icode_engine::RootBinding::Foreign(roots)) => return isolate(b, Trust::Foreign(roots)),
-        Err(_) => return isolate(b, Trust::Unverified),
+    let Ok(bound) = store.root_bindings(&b.declared) else {
+        return isolate(b, Trust::Unverified);
     };
-    b.trust = trust;
-    b
+    if bound.contains(&root_s) {
+        b.trust = Trust::Bound;
+        return b;
+    }
+    let seeds = bucket_seeds(store, &b.declared);
+    if !bound.is_empty() {
+        return isolate(b, Trust::Foreign(bound));
+    }
+    let mut roots = seeds;
+    roots.push(root_s.clone());
+    match store.bind_roots(&b.declared, &roots, true, BIND_WRITE_BUSY_MS) {
+        // Adopted, or the write could not be recorded: the read said first use.
+        Ok(true) | Err(_) => {
+            b.trust = Trust::FirstUse;
+            b
+        }
+        // Another root adopted the bucket between our read and our write.
+        Ok(false) => match store.root_bindings(&b.declared) {
+            Ok(now) if now.contains(&root_s) => TrustedBucket { trust: Trust::Bound, ..b },
+            Ok(now) => isolate(b, Trust::Foreign(now)),
+            Err(_) => isolate(b, Trust::Unverified),
+        },
+    }
 }
 
 /// [`declared_bucket`] checked against `store`'s bindings when a check applies.
@@ -2680,8 +2712,23 @@ fn isolate(mut b: TrustedBucket, trust: Trust) -> TrustedBucket {
 /// The bucket a hook uses for `--project` / `--cwd`: opens the central db (it
 /// creates it on a fresh install, like every hook) and checks the binding.
 fn hook_bucket(project: Option<&str>, cwd: Option<&std::path::Path>) -> TrustedBucket {
-    let store = icode_engine::SqliteMemoryStore::open_readonly(&central_db_path()).ok();
+    let store = open_hook_store();
     trusted_bucket_in(store.as_ref(), project, cwd)
+}
+
+/// How long a hook's own (best-effort) writes — access warm-up, recording a
+/// binding — wait for another writer. Session start must not stall behind one.
+const HOOK_BUSY_MS: u64 = 100;
+
+/// The central db for a hook: the normal open (creates it on a fresh install)
+/// with a SHORT busy timeout, else — a read-only file or directory, a db another
+/// process holds — a strict read-only connection, so the hook still READS what
+/// is there. Reads never wait: the db is in WAL mode.
+fn open_hook_store() -> Option<icode_engine::SqliteMemoryStore> {
+    let path = central_db_path();
+    icode_engine::SqliteMemoryStore::open_write_no_embedder(&path, HOOK_BUSY_MS)
+        .or_else(|_| icode_engine::SqliteMemoryStore::open_strict_readonly(&path, 200))
+        .ok()
 }
 
 /// The line a session-start context carries when the declared bucket was NOT
@@ -2873,12 +2920,9 @@ fn hook_session_fallback(project: &str) -> String {
 /// returns the behavioural fallback string on any error or empty store.
 fn build_session_start_context(project: &str) -> String {
     use icode_core::traits::WritableMemoryStore;
-    use icode_engine::SqliteMemoryStore;
 
-    let db_path = central_db_path();
-    let store = match SqliteMemoryStore::open_readonly(&db_path) {
-        Ok(s) => s,
-        Err(_) => return hook_session_fallback(project),
+    let Some(store) = open_hook_store() else {
+        return hook_session_fallback(project);
     };
 
     let Ok(prime) = session_prime(&store, project, true) else {
@@ -2995,13 +3039,9 @@ fn run_hook_precompact(project: Option<&str>, cwd: Option<&std::path::Path>) {
 /// profile + the project, listed for re-injection. Empty string when there are
 /// none (or the store can't open). Uses `list` only — NO embedding backend.
 fn build_precompact_context(project: &str) -> String {
-    use icode_engine::SqliteMemoryStore;
-
-    let db_path = central_db_path();
     // Read-only: no embedder, so this works even with Ollama down.
-    let store = match SqliteMemoryStore::open_readonly(&db_path) {
-        Ok(s) => s,
-        Err(_) => return String::new(),
+    let Some(store) = open_hook_store() else {
+        return String::new();
     };
     precompact_prime(&store, project).lines.join("\n")
 }

@@ -403,17 +403,18 @@ fn host_bucket(dir: &Path) -> Result<super::TrustedBucket, HostError> {
     let Some(store) = open_read()? else {
         return Ok(b);
     };
-    let bound = store.root_bindings(&b.declared).map_err(db_error)?;
+    // Decide from reads (a write on this read-only connection fails at once and
+    // never changes the decision)…
+    let decided = super::bind_bucket(&store, b.clone());
     drop(store);
-    let root = b.root.as_ref().map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
-    if bound.contains(&root) {
-        return Ok(super::TrustedBucket { trust: super::Trust::Bound, ..b });
+    // …and only a tree that is trusted but not yet recorded opens the db for
+    // writing, best-effort: if that fails, the read decision stands.
+    if matches!(decided.trust, super::Trust::FirstUse) {
+        if let Ok(base) = open_write() {
+            return Ok(super::bind_bucket(&base, b));
+        }
     }
-    if !bound.is_empty() {
-        return Ok(super::isolate(b, super::Trust::Foreign(bound)));
-    }
-    let base = open_write()?;
-    Ok(super::bind_bucket(&base, b))
+    Ok(decided)
 }
 
 /// Whether the bucket is known to hold another repository's memory too: a marker

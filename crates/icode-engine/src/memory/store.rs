@@ -1519,7 +1519,7 @@ impl SqliteMemoryStore {
 // trees a bucket belongs to, so a foreign checkout that happens to (or chooses to)
 // carry the same name does not get that bucket's memory. Created lazily: an older
 // binary ignores the table, and a db that never saw a binding behaves as before
-// until its buckets are first met (see [`SqliteMemoryStore::check_root_binding`]).
+// until its buckets are first met (see `bind_bucket` in the `icode` binary).
 
 /// DDL of the binding table (idempotent).
 const ROOT_BINDINGS_DDL: &str = "CREATE TABLE IF NOT EXISTS project_roots (\
@@ -1528,20 +1528,11 @@ const ROOT_BINDINGS_DDL: &str = "CREATE TABLE IF NOT EXISTS project_roots (\
      bound_at TEXT NOT NULL, \
      PRIMARY KEY (project, root))";
 
-/// How a working-tree root relates to the bucket it declares.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RootBinding {
-    /// The bucket had no bound roots yet: this root (and the seeds) were bound now.
-    FirstUse,
-    /// The root is one of the bucket's bound roots.
-    Bound,
-    /// The bucket belongs to other roots (listed) — not to this one.
-    Foreign(Vec<String>),
-}
-
 impl SqliteMemoryStore {
     /// The roots bound to `project`, oldest first. Empty when there are none or
-    /// the table does not exist yet (works on a strict read-only connection).
+    /// the table does not exist yet. A plain read — no write transaction — so it
+    /// works on a strict read-only connection and never waits behind a writer
+    /// (WAL readers do not block).
     pub fn root_bindings(&self, project: &str) -> Result<Vec<String>> {
         let conn = self.conn.lock().map_err(store_err)?;
         let mut st = match conn.prepare("SELECT root FROM project_roots WHERE project = ?1 ORDER BY bound_at, root") {
@@ -1553,43 +1544,43 @@ impl SqliteMemoryStore {
         rows.collect::<std::result::Result<_, _>>().map_err(store_err)
     }
 
-    /// Check `root` against `project`'s bound roots and bind on first use, in ONE
-    /// `BEGIN IMMEDIATE` transaction (two first sessions cannot both win):
-    ///
-    /// * no root bound yet → `seeds` (roots already known to own the bucket, e.g.
-    ///   the registry's) and `root` are bound → [`RootBinding::FirstUse`];
-    /// * `root` is bound → [`RootBinding::Bound`];
-    /// * otherwise → [`RootBinding::Foreign`], nothing written.
-    pub fn check_root_binding(&self, project: &str, root: &str, seeds: &[String]) -> Result<RootBinding> {
+    /// Bind `roots` to `project`, waiting at most `busy_ms` for the write lock
+    /// (the connection's own busy timeout is restored afterwards). With
+    /// `only_if_unbound`, the insert happens only when `project` has no bound root
+    /// yet, checked inside the same `BEGIN IMMEDIATE` transaction, so two first
+    /// sessions cannot both adopt a bucket; `Ok(false)` then means another root
+    /// won the race. The caller decides trust from its reads first and treats a
+    /// failed write as "not recorded", never as "not trusted".
+    pub fn bind_roots(&self, project: &str, roots: &[String], only_if_unbound: bool, busy_ms: u64) -> Result<bool> {
         let mut conn = self.conn.lock().map_err(store_err)?;
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(store_err)?;
-        tx.execute(ROOT_BINDINGS_DDL, []).map_err(store_err)?;
-        let bound: Vec<String> = {
-            let mut st = tx
-                .prepare("SELECT root FROM project_roots WHERE project = ?1 ORDER BY bound_at, root")
+        let before: i64 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap_or(5000);
+        conn.busy_timeout(std::time::Duration::from_millis(busy_ms)).map_err(store_err)?;
+        let res = (|| -> Result<bool> {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(store_err)?;
-            let rows = st.query_map([project], |r| r.get::<_, String>(0)).map_err(store_err)?;
-            rows.collect::<std::result::Result<_, _>>().map_err(store_err)?
-        };
-        let outcome = if bound.is_empty() {
+            tx.execute(ROOT_BINDINGS_DDL, []).map_err(store_err)?;
+            if only_if_unbound {
+                let n: i64 = tx
+                    .query_row("SELECT COUNT(*) FROM project_roots WHERE project = ?1", [project], |r| r.get(0))
+                    .map_err(store_err)?;
+                if n > 0 {
+                    return Ok(false);
+                }
+            }
             let now = now_iso();
-            for r in seeds.iter().map(String::as_str).chain(std::iter::once(root)) {
+            for r in roots {
                 tx.execute(
                     "INSERT OR IGNORE INTO project_roots (project, root, bound_at) VALUES (?1, ?2, ?3)",
                     params![project, r, now],
                 )
                 .map_err(store_err)?;
             }
-            RootBinding::FirstUse
-        } else if bound.iter().any(|b| b == root) {
-            RootBinding::Bound
-        } else {
-            RootBinding::Foreign(bound)
-        };
-        tx.commit().map_err(store_err)?;
-        Ok(outcome)
+            tx.commit().map_err(store_err)?;
+            Ok(true)
+        })();
+        let _ = conn.busy_timeout(std::time::Duration::from_millis(before.max(0) as u64));
+        res
     }
 
     /// Bind `root` to `project` explicitly (`icode bind`, `rename-project

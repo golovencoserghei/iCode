@@ -237,3 +237,58 @@ fn rename_project_moves_the_bindings() {
     let (list, _, _) = icode(&home, &["bind", "OldName", "--list"]);
     assert!(list.contains("no trees bound"), "{list}");
 }
+
+/// A checkout at `dir` whose `origin` is `url`.
+fn repo_with_origin(dir: &Path, url: &str) -> PathBuf {
+    let r = repo(dir);
+    std::fs::write(
+        r.join(".git/config"),
+        format!("[core]\n\tbare = false\n[remote \"origin\"]\n\turl = {url}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n"),
+    )
+    .unwrap();
+    r
+}
+
+#[test]
+fn a_locked_or_read_only_db_never_shards_a_bound_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let db = db(&home);
+    seed(&db, "mem_V1__Victim", "Victim", SECRET);
+    let victim = repo_with_origin(&tmp.path().join("Victim"), "git@github.com:alice/victim.git");
+    assert!(session_start(&home, &victim).contains(SECRET));
+
+    // Another writer holds BEGIN IMMEDIATE for the whole call.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let wt = worktree(&victim, &tmp.path().join("Victim-wt"));
+    for tree in [&victim, &wt] {
+        let t = std::time::Instant::now();
+        let out = session_start(&home, tree);
+        let ms = t.elapsed().as_millis();
+        assert!(out.contains(SECRET) && !out.contains("Victim@"), "{}: {out}", tree.display());
+        assert!(ms < 300, "{}: {ms} ms behind a held write lock", tree.display());
+        eprintln!("held write lock: {} → {ms} ms", tree.display());
+    }
+    conn.execute_batch("ROLLBACK").unwrap();
+    drop(conn);
+
+    // A read-only db: still the declared bucket.
+    let dir = home.join(".icode");
+    let set_ro = |ro: bool| {
+        for f in std::fs::read_dir(&dir).unwrap().flatten() {
+            let mut p = f.metadata().unwrap().permissions();
+            p.set_readonly(ro);
+            std::fs::set_permissions(f.path(), p).unwrap();
+        }
+    };
+    set_ro(true);
+    let t = std::time::Instant::now();
+    let out = session_start(&home, &victim);
+    let ms = t.elapsed().as_millis();
+    set_ro(false);
+    assert!(out.contains(SECRET) && !out.contains("Victim@"), "{out}");
+    assert!(ms < 300, "{ms} ms on a read-only db");
+    eprintln!("read-only db → {ms} ms");
+}
