@@ -632,7 +632,21 @@ fn op_session_end(args: &Map<String, Value>) -> HostResult {
     let chat_tag = format!("chat:{key}");
     let tags = vec![SESSION_TAG.to_string(), chat_tag.clone()];
 
-    let existing = base.find_by_tag(Some(&project), &chat_tag, true).map_err(db_error)?;
+    // find → add/update must be atomic across processes: the host fires
+    // session-end from several places at once (tab close, turn end, idle), and
+    // without this six parallel calls for one chat left four records. A file lock
+    // next to the db serializes them (a db transaction cannot: `add` embeds over
+    // HTTP and runs its own transaction). Released when `_guard` drops.
+    let _guard = SessionEndLock::acquire()?;
+    let mut existing = base.find_by_tag(Some(&project), &chat_tag, true).map_err(db_error)?;
+    // Records left by an earlier race: keep the oldest (the id the host saw first),
+    // fold the others into it.
+    let mut duplicates_removed = 0;
+    while existing.len() > 1 {
+        let dup = existing.remove(0);
+        store.delete(&dup.id).map_err(write_error)?;
+        duplicates_removed += 1;
+    }
     let (id, action) = match existing.first() {
         Some(rec) => {
             let mut keep = rec.tags.clone();
@@ -673,7 +687,47 @@ fn op_session_end(args: &Map<String, Value>) -> HostResult {
             }
         }
     }
-    Ok(json!({ "id": id.as_str(), "action": action, "draftsRemoved": drafts_removed }))
+    Ok(json!({
+        "id": id.as_str(),
+        "action": action,
+        "draftsRemoved": drafts_removed,
+        "duplicatesRemoved": duplicates_removed,
+    }))
+}
+
+/// Exclusive advisory lock on `<db dir>/session-end.lock`, held for one
+/// session-end. Waits at most [`SESSION_END_LOCK_MS`], then `db_busy`.
+struct SessionEndLock {
+    _file: std::fs::File,
+}
+
+/// How long a session-end waits for another one to finish (one embed + write).
+const SESSION_END_LOCK_MS: u64 = WRITE_EMBED_TIMEOUT_MS + WRITE_BUSY_MS;
+
+impl SessionEndLock {
+    fn acquire() -> Result<Self, HostError> {
+        let db = PathBuf::from(super::central_db_path());
+        let path = db.parent().map(|p| p.join("session-end.lock")).unwrap_or_else(|| PathBuf::from("session-end.lock"));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| fail("db_error", format!("cannot open {}: {e}", path.display())))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let deadline = Instant::now() + std::time::Duration::from_millis(SESSION_END_LOCK_MS);
+            // SAFETY: flock on a descriptor we own; non-blocking, so it cannot hang.
+            while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                if Instant::now() >= deadline {
+                    return Err(fail("db_busy", "another session-end is still running"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        Ok(Self { _file: file })
+    }
 }
 
 /// The deterministic summary text: `Чат FlowCode «title». Итог: … Файлы: …`, with

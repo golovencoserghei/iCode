@@ -638,6 +638,53 @@ fn session_end_upserts_one_record_per_chat_and_drops_the_stop_draft() {
     assert!(content.contains("chip done, tests green"), "{content}");
 }
 
+fn chat_rows(db: &Path, key: &str) -> i64 {
+    count(db, &format!("SELECT COUNT(*) FROM memories m WHERE EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = 'chat:{key}')"))
+}
+
+#[test]
+fn parallel_session_ends_for_one_chat_leave_one_record() {
+    let (home, db) = seeded_home();
+    let h = home.path().to_path_buf();
+    // Was: six parallel calls → four records (find_by_tag + add, no lock).
+    let runs: Vec<_> = (0..6)
+        .map(|i| {
+            let h = h.clone();
+            std::thread::spawn(move || {
+                session_end(
+                    &h,
+                    "fake",
+                    json!({"project": "demo", "sessionKey": "race-1", "title": "Race", "files": [], "summary": format!("turn {i} done")}),
+                )
+            })
+        })
+        .collect();
+    let replies: Vec<Value> = runs.into_iter().map(|t| t.join().unwrap()).collect();
+    for r in &replies {
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    assert_eq!(chat_rows(&db, "race-1"), 1);
+    let created = replies.iter().filter(|r| r["data"]["action"] == "created").count();
+    assert_eq!(created, 1, "{replies:?}");
+}
+
+#[test]
+fn session_end_collapses_duplicates_left_by_an_earlier_race() {
+    let (home, db) = seeded_home();
+    for (id, at) in [("mem_D1__demo", "2026-10-01T00:00:00+00:00"), ("mem_D2__demo", "2026-10-02T00:00:00+00:00"), ("mem_D3__demo", "2026-10-03T00:00:00+00:00")] {
+        seed(&db, Seed { id, content: "Чат FlowCode «Dup».", category: "progress", importance: 1.0, tags: &["flowcode-session", "chat:dup-1"], created_at: at, ..Default::default() });
+    }
+    let data = ok_data(session_end(
+        home.path(),
+        "fake",
+        json!({"project": "demo", "sessionKey": "dup-1", "title": "Dup", "files": [], "summary": "merged"}),
+    ));
+    assert_eq!(data["action"], "updated");
+    assert_eq!(data["id"], "mem_D1__demo", "the oldest record is kept");
+    assert_eq!(data["duplicatesRemoved"], 2);
+    assert_eq!(chat_rows(&db, "dup-1"), 1);
+}
+
 #[test]
 fn session_end_without_an_embedder_changes_nothing() {
     let (home, db) = seeded_home();
