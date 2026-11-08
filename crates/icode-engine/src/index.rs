@@ -390,6 +390,10 @@ pub fn reconcile_by_stat(root: &Path, store: &SqliteCodeStore, under: &Path) -> 
         // The whole-graph `resolve_call_edges(None)` below re-grades every edge, so
         // the per-file cross-file re-grade would only repeat it.
         match index_one_file_scoped(path, store, root) {
+            Ok(s) if s.files_deleted > 0 => {
+                any_change = true; // grew past the size cap and left the index
+                stats.files_deleted += s.files_deleted;
+            }
             Ok(s) if s.files_indexed == 0 => stats.files_skipped += 1,
             Ok(s) => {
                 any_change = true;
@@ -527,6 +531,7 @@ fn write_parsed(store: &SqliteCodeStore, pf: &ParsedFile) -> Result<FileCounts> 
         calls: pf.calls.len() as u64,
         routes: pf.routes.len() as u64,
         code_chunks: pf.chunks.len() as u64,
+        removed: false,
     })
 }
 
@@ -617,9 +622,9 @@ pub fn index_one_file_noting(
     let before = store.function_names_in_file(&key)?;
     let stats = index_one_file_scoped(path, store, root)?;
     let after = store.function_names_in_file(&key)?;
-    // An oversize file is dropped yet reported as skipped: compare the name sets
+    // An oversize file is dropped (reported as deleted): compare the name sets
     // too, so its vanished definitions still re-grade their callers.
-    if stats.files_indexed > 0 || before != after {
+    if stats.files_indexed > 0 || stats.files_deleted > 0 || before != after {
         touched.extend(before);
         touched.extend(after);
     }
@@ -637,6 +642,11 @@ pub fn delete_one_file_noting(store: &SqliteCodeStore, key: &str, touched: &mut 
 /// Re-index one file and re-grade only ITS outgoing edges (no cross-file pass).
 fn index_one_file_scoped(path: &Path, store: &SqliteCodeStore, root: &Path) -> Result<IndexStats> {
     let counts = index_file(path, store, root)?;
+    // Dropped for size: its rows are gone — a DELETION, so the caller's
+    // whole-graph follow-up (cross-file re-grade, ranks) must run.
+    if counts.removed {
+        return Ok(IndexStats { files_deleted: 1, ..Default::default() });
+    }
     // `index_file` returns zeroed counts when the content hash matched and it skipped
     // the reparse. Report that as SKIPPED, not indexed: the daemon uses this to decide
     // whether anything actually changed, and a false "indexed" makes it redo the
@@ -766,6 +776,9 @@ struct FileCounts {
     calls: u64,
     routes: u64,
     code_chunks: u64,
+    /// The file was in the index and has just been dropped from it (it grew past
+    /// the size cap). Nothing was written, but the graph DID change.
+    removed: bool,
 }
 
 impl FileCounts {
@@ -799,8 +812,10 @@ fn index_file(path: &Path, store: &SqliteCodeStore, root: &Path) -> Result<FileC
             path.display(),
             max_file_bytes()
         );
-        store.delete_file(&path.to_string_lossy())?;
-        return Ok(FileCounts::default());
+        let key = path.to_string_lossy();
+        let removed = store.stat_file(&key)?.is_some();
+        store.delete_file(&key)?;
+        return Ok(FileCounts { removed, ..Default::default() });
     }
 
     let source = std::fs::read_to_string(path).map_err(|e| Error::Io(e.to_string()))?;

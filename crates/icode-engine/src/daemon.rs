@@ -356,6 +356,9 @@ fn process_batch(root: &Path, store: &SqliteCodeStore, mut paths: Vec<PathBuf>) 
                 // `touch`, a container remounting the tree). `index_one_file` now
                 // hash-skips those and reports them as skipped, so an idle project
                 // costs a read + a hash instead of a reparse.
+                // Grew past the size cap: its rows were dropped. That IS a change —
+                // callers elsewhere lost a definition and the ranks moved.
+                Ok(s) if s.files_deleted > 0 => deleted += 1,
                 Ok(s) if s.files_indexed == 0 => {}
                 Ok(_) => reindexed += 1,
                 Err(e) => {
