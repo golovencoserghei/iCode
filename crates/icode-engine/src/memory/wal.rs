@@ -191,6 +191,27 @@ impl WritableMemoryStore for WalStore {
         Ok(())
     }
 
+    fn set_importance_category(
+        &self,
+        id: &MemoryId,
+        importance: Option<f32>,
+        category: Option<Category>,
+    ) -> Result<()> {
+        if importance.is_none() && category.is_none() {
+            return Ok(());
+        }
+        self.inner.set_importance_category(id, importance, category)?;
+        self.audit(json!({
+            "ts": Utc::now().to_rfc3339(),
+            "op": "set_meta",
+            "id": id.0,
+            "project": id.project(),
+            "importance": importance,
+            "category": category.map(category_str),
+        }));
+        Ok(())
+    }
+
     // record_access / upsert_project / touch_session are bookkeeping, not durable
     // content mutations — delegated WITHOUT an audit line (would flood the log;
     // access warm-up fires on every search).
@@ -287,6 +308,9 @@ mod tests {
         fn touch_session(&self, _: &str, _: &str) -> Result<()> {
             Ok(())
         }
+        fn set_importance_category(&self, _: &MemoryId, _: Option<f32>, _: Option<Category>) -> Result<()> {
+            Ok(())
+        }
     }
 
     fn new_mem(project: &str, content: &str) -> NewMemory {
@@ -353,6 +377,9 @@ mod tests {
         store.update(&MemoryId("mem_1__p".into()), Some("b"), None).unwrap();
         store.delete(&MemoryId("mem_1__p".into())).unwrap();
         store.resolve(&MemoryId("mem_2__p".into()), "done").unwrap();
+        store.set_importance_category(&MemoryId("mem_2__p".into()), Some(4.0), None).unwrap();
+        // A no-op metadata change is not a write.
+        store.set_importance_category(&MemoryId("mem_2__p".into()), None, None).unwrap();
         // Reads + bookkeeping must add NO lines.
         let _ = store.search("p", "q", 5, None, false).unwrap();
         let _ = store.get(&MemoryId("mem_1__p".into())).unwrap();
@@ -363,7 +390,7 @@ mod tests {
             .iter()
             .map(|l| l["op"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(ops, vec!["add", "update", "delete", "resolve"], "only the 4 mutations are logged");
+        assert_eq!(ops, vec!["add", "update", "delete", "resolve", "set_meta"], "only the 5 mutations are logged");
     }
 
     #[test]

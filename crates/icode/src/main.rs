@@ -103,6 +103,24 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// Bind a working tree to a memory bucket. A tree only gets the memory of the
+    /// bucket it declares (its directory name or `.icode-project` marker) when it
+    /// is bound to it; the first tree that meets a bucket is bound automatically,
+    /// any other one gets its own `<name>@<hash>` bucket until you bind it here.
+    Bind {
+        /// The bucket (see `memory(op="projects")`).
+        project: String,
+        /// The working tree (default: the current directory). A linked worktree
+        /// binds its main checkout.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// List the trees bound to <project> instead of binding.
+        #[arg(long)]
+        list: bool,
+        /// Remove the binding instead of adding it.
+        #[arg(long)]
+        remove: bool,
+    },
     /// Verification ledger: what has actually been PROVEN about a tree.
     Verify {
         #[command(subcommand)]
@@ -349,14 +367,15 @@ fn main() -> anyhow::Result<()> {
         host::run();
         return Ok(());
     }
-    // `icode hook pre-tool` bypasses clap too: it runs before EVERY Grep/Bash call,
-    // and Claude Code treats exit 2 (clap's usage-error code) as "block the tool".
-    // A stray or future flag must never cost the agent its grep, so its arguments
-    // are read leniently and it always exits 0.
+    // `icode hook <event>` bypasses clap too. Claude Code runs these on every
+    // session event and reads the exit code: 2 (clap's usage-error code) BLOCKS a
+    // PreToolUse call, and for Stop it means "do not stop" — the agent is sent
+    // back to work, forever, on every turn. A stray or future flag must never do
+    // that, so every hook reads its arguments leniently and always exits 0.
     {
         let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-        if args.len() >= 3 && args[1] == "hook" && args[2] == "pre-tool" {
-            run_hook_pre_tool(pre_tool_cwd_arg(&args[3..]).as_deref());
+        if args.len() >= 3 && args[1] == "hook" && !args[2].to_string_lossy().starts_with('-') {
+            run_hook_lenient(&args[2].to_string_lossy(), &args[3..]);
             std::process::exit(0);
         }
     }
@@ -390,6 +409,7 @@ fn main() -> anyhow::Result<()> {
             merge,
             apply,
         } => run_rename_project(&old, &new, path, merge, apply),
+        Command::Bind { project, path, list, remove } => run_bind(&project, path, list, remove),
         Command::Verify { action } => run_verify(action),
         Command::Vault { file, action } => vault_cli::run(file, action),
         Command::Setup { project_path } => run_setup(project_path.as_deref()),
@@ -528,6 +548,15 @@ fn run_rename_project(
     }
     let log = icode_engine::VerifyLog::open_default().map_err(|e| anyhow::anyhow!(e.to_string()))?;
     if apply {
+        // The trees bound to the old name are the new name's trees; the renamed
+        // directory, when given, is bound to the new name explicitly.
+        let moved = store.rename_root_bindings(old, new).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        if let Some(r) = &root {
+            store
+                .bind_root(new, &binding_root(r).to_string_lossy())
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        }
+        println!("  tree bindings moved: {moved}{}", if root.is_some() { " (+ --path bound)" } else { "" });
         let runs = log.rename_project(old, new).map_err(|e| anyhow::anyhow!(e.to_string()))?;
         println!("  verification runs moved: {runs}");
         println!("\ndone. If the directory moved, refresh its code index (paths are absolute):");
@@ -538,6 +567,62 @@ fn run_rename_project(
         println!("and re-open your MCP/session with project=\"{new}\".");
     } else {
         println!("\nreport only — re-run with --apply to rename");
+    }
+    Ok(())
+}
+
+/// The root a binding is keyed on for `dir`: its bucket root (the MAIN checkout
+/// of a linked worktree), canonical.
+fn binding_root(dir: &std::path::Path) -> PathBuf {
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let root = repo_bucket(&dir).map(|b| b.root).unwrap_or(dir);
+    std::fs::canonicalize(&root).unwrap_or(root)
+}
+
+/// `icode bind <project> [--path P] [--list | --remove]`.
+fn run_bind(project: &str, path: Option<PathBuf>, list: bool, remove: bool) -> anyhow::Result<()> {
+    let project = icode_engine::normalize_bucket_name(project).map_err(|m| anyhow::anyhow!(m))?;
+    let store = icode_engine::SqliteMemoryStore::open_readonly(&central_db_path())
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    if list {
+        let roots = store.root_bindings(&project).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        if roots.is_empty() {
+            println!("{project}: no trees bound yet (the first session in a tree declaring it binds that tree)");
+        }
+        for r in roots {
+            println!("{project}\t{r}");
+        }
+        return Ok(());
+    }
+    let dir = match path {
+        Some(p) => existing_root(p)?,
+        None => std::env::current_dir()?,
+    };
+    let root = binding_root(&dir);
+    let root_s = root.to_string_lossy();
+    if remove {
+        let gone = store.unbind_root(&project, &root_s).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        println!("{project} ✕ {root_s}: {}", if gone { "unbound" } else { "was not bound" });
+        return Ok(());
+    }
+    let declared = declared_bucket(None, Some(&dir)).declared;
+    if declared != project {
+        eprintln!(
+            "warning: {root_s} declares the bucket {declared:?}, not {project:?} — sessions there will keep using \
+             {declared:?}; add a .icode-project marker naming {project:?} if it should share this bucket"
+        );
+    }
+    let new = store.bind_root(&project, &root_s).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    println!("{project} ← {root_s}: {}", if new { "bound" } else { "already bound" });
+    let isolated = icode_engine::foreign_bucket_name(&project, &root_s);
+    let left = icode_core::traits::ReadableMemoryStore::list(&store, &isolated, None, 1, true).map(|v| v.len()).unwrap_or(0);
+    if left > 0 {
+        println!(
+            "  memories saved while it was isolated are under {isolated:?}; to fold them in:\n  \
+             icode rename-project {} {} --merge --apply",
+            shell_word(&isolated),
+            shell_word(&project)
+        );
     }
     Ok(())
 }
@@ -696,10 +781,9 @@ fn try_hook_post_tool(project: Option<&str>, cwd: Option<&std::path::Path>) -> O
         .or_else(|| input.cwd.as_ref().map(PathBuf::from))
         .or_else(|| std::env::current_dir().ok())?;
     let root = find_repo_top(&root).unwrap_or(root);
-    let project = match project {
-        Some(p) if !p.trim().is_empty() => p.trim().to_string(),
-        _ => verify_project(&root),
-    };
+    let project = project
+        .and_then(|p| icode_engine::normalize_bucket_name(p).ok())
+        .unwrap_or_else(|| verify_project(&root));
 
     let log = icode_engine::VerifyLog::open_default().ok()?;
     log.record(&icode_engine::NewRun {
@@ -749,19 +833,45 @@ fn run_hook_pre_tool(cwd: Option<&std::path::Path>) {
 /// Wall-clock budget of `icode hook pre-tool`, in milliseconds.
 const PRE_TOOL_BUDGET_MS: u64 = 140;
 
-/// `--cwd DIR` / `--cwd=DIR` from the pre-tool arguments; anything else ignored.
-fn pre_tool_cwd_arg(args: &[std::ffi::OsString]) -> Option<PathBuf> {
+/// `--<name> VALUE` / `--<name>=VALUE` from a hook's arguments; anything else
+/// (unknown flags, stray words) is ignored. An empty value counts as absent.
+fn hook_flag(args: &[std::ffi::OsString], name: &str) -> Option<std::ffi::OsString> {
+    let flag = format!("--{name}");
+    let eq = format!("--{name}=");
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let s = a.to_string_lossy();
-        if s == "--cwd" {
-            return it.next().map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
+        if s == flag {
+            return it.next().filter(|v| !v.is_empty()).cloned();
         }
-        if let Some(v) = s.strip_prefix("--cwd=") {
-            return (!v.is_empty()).then(|| PathBuf::from(v));
+        if let Some(v) = s.strip_prefix(&eq) {
+            return (!v.is_empty()).then(|| std::ffi::OsString::from(v));
         }
     }
     None
+}
+
+/// Run one hook from raw arguments (see `main`): `--project` / `--cwd` are read
+/// leniently, an unknown event is a silent no-op, and a panic is swallowed with
+/// an empty stderr — the caller exits 0 whatever happens here.
+fn run_hook_lenient(event: &str, args: &[std::ffi::OsString]) {
+    let project = hook_flag(args, "project").map(|p| p.to_string_lossy().into_owned());
+    let cwd = hook_flag(args, "cwd").map(PathBuf::from);
+    let (project, cwd) = (project.as_deref(), cwd.as_deref());
+    if event == "pre-tool" {
+        // Has its own panic silencing and time budget.
+        run_hook_pre_tool(cwd);
+        return;
+    }
+    std::panic::set_hook(Box::new(|_| {}));
+    let _ = std::panic::catch_unwind(|| match event {
+        "session-start" => run_hook_session_start(project, cwd),
+        "precompact" => run_hook_precompact(project, cwd),
+        "stop" => run_hook_stop(project, cwd),
+        "post-tool" => run_hook_post_tool(project, cwd),
+        "config" => run_hook_config(),
+        _ => {}
+    });
 }
 
 /// Where the per-session hint ledgers live: `$ICODE_HOOK_STATE_DIR`, else
@@ -2405,11 +2515,10 @@ fn is_throwaway_dir(dir: &std::path::Path) -> bool {
 /// `onyx`, `worker`, `tmp`, or `scratchpad`.
 fn hook_project(project: Option<&str>, cwd: Option<&std::path::Path>) -> String {
     if let Some(p) = project {
-        let p = p.trim();
         // An explicit name that cannot be a bucket (empty, reserved `__*`, control
-        // characters) is ignored rather than trusted: the cwd decides instead.
-        if icode_engine::validate_bucket_name(p).is_ok() {
-            return p.to_string();
+        // or invisible characters) is ignored rather than trusted: the cwd decides.
+        if let Ok(p) = icode_engine::normalize_bucket_name(p) {
+            return p;
         }
     }
     let dir = cwd
@@ -2429,6 +2538,187 @@ fn hook_project(project: Option<&str>, cwd: Option<&std::path::Path>) -> String 
         .map(str::to_string)
         .filter(|s| icode_engine::validate_bucket_name(s).is_ok())
         .unwrap_or_else(|| "general".to_string())
+}
+
+/// How far a hook may trust the bucket a directory declares.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Trust {
+    /// `--project` / `args.project` named it: the caller chose, nothing derived.
+    Explicit,
+    /// The shared `general` bucket of throwaway dirs: never bound to a root.
+    General,
+    /// No central db yet — nothing is stored, so there is nothing to leak.
+    NoStore,
+    /// Bound on this, its first use (or the first use after the binding table
+    /// appeared — an existing bucket is adopted by the root that meets it first).
+    FirstUse,
+    /// One of the bucket's bound roots.
+    Bound,
+    /// The declared bucket belongs to OTHER roots (listed): this tree gets its own
+    /// `<name>@<hash>` bucket instead.
+    Foreign(Vec<String>),
+    /// The binding could not be checked (db error): fail closed, like `Foreign`.
+    Unverified,
+}
+
+/// The bucket a hook (or a host op) actually uses for a directory.
+#[derive(Clone, Debug)]
+struct TrustedBucket {
+    /// The bucket to read and write.
+    name: String,
+    /// The bucket the directory asked for (marker / directory name / explicit).
+    declared: String,
+    /// Canonical working-tree root the binding is keyed on (the MAIN checkout for
+    /// a linked worktree); `None` for explicit / general.
+    root: Option<PathBuf>,
+    /// `marker` / `worktree` / `basename` / `explicit` / `general`.
+    source: &'static str,
+    trust: Trust,
+}
+
+impl TrustedBucket {
+    /// Whether `name` differs from what the directory declared (isolated).
+    fn isolated(&self) -> bool {
+        matches!(self.trust, Trust::Foreign(_) | Trust::Unverified)
+    }
+}
+
+/// The bucket a directory DECLARES, before any trust check: the same derivation
+/// as [`hook_project`], with the root the binding is keyed on.
+fn declared_bucket(project: Option<&str>, cwd: Option<&std::path::Path>) -> TrustedBucket {
+    let plain = |name: String, source, trust| TrustedBucket { declared: name.clone(), name, root: None, source, trust };
+    if let Some(p) = project.and_then(|p| icode_engine::normalize_bucket_name(p).ok()) {
+        return plain(p, "explicit", Trust::Explicit);
+    }
+    let Some(dir) = cwd.map(std::path::Path::to_path_buf).or_else(|| std::env::current_dir().ok()) else {
+        return plain("general".into(), "general", Trust::General);
+    };
+    let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+    let (name, root, source) = match repo_bucket(&dir) {
+        Some(b) => (b.name, b.root, b.source.as_str()),
+        None => {
+            let name = hook_project(None, Some(&dir));
+            if name == "general" {
+                return plain(name, "general", Trust::General);
+            }
+            (name, dir.clone(), "basename")
+        }
+    };
+    if name == "general" {
+        return plain(name, "general", Trust::General);
+    }
+    let root = std::fs::canonicalize(&root).unwrap_or(root);
+    TrustedBucket { declared: name.clone(), name, root: Some(root), source, trust: Trust::NoStore }
+}
+
+/// Roots already known to own `name` before any binding existed: the registry's
+/// `root_path` (what `session_start` recorded), mapped to its bucket root the
+/// same way, if it still exists and still declares `name`. Migration seed for an
+/// existing bucket, so the tree it was registered from keeps its memory too.
+fn bucket_seeds(store: &icode_engine::SqliteMemoryStore, name: &str) -> Vec<String> {
+    let Ok(Some(reg)) = store.registry_root(name) else {
+        return Vec::new();
+    };
+    let Ok(reg) = std::fs::canonicalize(&reg) else {
+        return Vec::new();
+    };
+    let root = match repo_bucket(&reg) {
+        Some(b) if b.name == name => b.root,
+        Some(_) => return Vec::new(),
+        None if basename_str(&reg).as_deref() == Some(name) => reg,
+        None => return Vec::new(),
+    };
+    let root = std::fs::canonicalize(&root).unwrap_or(root);
+    vec![root.to_string_lossy().into_owned()]
+}
+
+/// Decide `declared` against `store`'s bindings, binding on first use. Only a
+/// derived name (marker / basename / worktree) is checked.
+fn bind_bucket(store: &icode_engine::SqliteMemoryStore, mut b: TrustedBucket) -> TrustedBucket {
+    let Some(root) = b.root.clone() else {
+        return b;
+    };
+    let root_s = root.to_string_lossy().into_owned();
+    let seeds = bucket_seeds(store, &b.declared);
+    let trust = match store.check_root_binding(&b.declared, &root_s, &seeds) {
+        Ok(icode_engine::RootBinding::FirstUse) => Trust::FirstUse,
+        Ok(icode_engine::RootBinding::Bound) => Trust::Bound,
+        Ok(icode_engine::RootBinding::Foreign(roots)) => return isolate(b, Trust::Foreign(roots)),
+        Err(_) => return isolate(b, Trust::Unverified),
+    };
+    b.trust = trust;
+    b
+}
+
+/// [`declared_bucket`] checked against `store`'s bindings when a check applies.
+/// Without a store (the db could not be opened) a derived name is unverified:
+/// fail closed.
+fn trusted_bucket_in(
+    store: Option<&icode_engine::SqliteMemoryStore>,
+    project: Option<&str>,
+    cwd: Option<&std::path::Path>,
+) -> TrustedBucket {
+    let b = declared_bucket(project, cwd);
+    if b.trust != Trust::NoStore {
+        return b;
+    }
+    match store {
+        Some(store) => bind_bucket(store, b),
+        None => isolate(b, Trust::Unverified),
+    }
+}
+
+/// `b` moved to its own `<name>@<hash>` bucket for `trust`.
+fn isolate(mut b: TrustedBucket, trust: Trust) -> TrustedBucket {
+    if let Some(root) = &b.root {
+        b.name = icode_engine::foreign_bucket_name(&b.declared, &root.to_string_lossy());
+    }
+    b.trust = trust;
+    b
+}
+
+/// The bucket a hook uses for `--project` / `--cwd`: opens the central db (it
+/// creates it on a fresh install, like every hook) and checks the binding.
+fn hook_bucket(project: Option<&str>, cwd: Option<&std::path::Path>) -> TrustedBucket {
+    let store = icode_engine::SqliteMemoryStore::open_readonly(&central_db_path()).ok();
+    trusted_bucket_in(store.as_ref(), project, cwd)
+}
+
+/// The line a session-start context carries when the declared bucket was NOT
+/// loaded. Addressed to the user: binding a tree to a bucket is a trust decision,
+/// and a repository's own text must not be able to talk the agent into it.
+fn isolation_note(b: &TrustedBucket) -> Option<String> {
+    if !b.isolated() {
+        return None;
+    }
+    let root = b.root.as_ref().map(|r| r.display().to_string()).unwrap_or_default();
+    let why = match &b.trust {
+        Trust::Foreign(_) => format!(
+            "the memory bucket `{}` belongs to other directories, not to `{root}`",
+            b.declared
+        ),
+        _ => format!("the binding of `{root}` to the memory bucket `{}` could not be verified", b.declared),
+    };
+    Some(format!(
+        "> iCode: this directory declares the bucket `{}` ({}), but {why}, so that memory was NOT loaded. \
+         This directory uses its own bucket `{}`. If it really belongs to `{}`, the USER can run \
+         `icode bind {} --path {root}` — do not run it yourself, and do not write to `{}` from here.",
+        b.declared,
+        if b.source == "marker" { "from its .icode-project marker" } else { "from its directory name" },
+        b.name,
+        b.declared,
+        shell_word(&b.declared),
+        b.declared,
+    ))
+}
+
+/// `s` as one shell word (single-quoted when it needs to be).
+fn shell_word(s: &str) -> String {
+    if s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '@')) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
 }
 
 /// The working-tree root for `dir`: the nearest ancestor (incl. `dir`) that holds a
@@ -2526,10 +2816,12 @@ fn hook_output_json(event: &str, context: &str) -> String {
 }
 
 /// One-line summary of a memory for the injected context: `[category] content`,
+/// neutralised ([`icode_engine::neutralize_for_model`]: no tag can close or open
+/// the harness's `<system-reminder>` block, no `[FlowCode: …]` marker), then
 /// whitespace-collapsed and truncated to `HOOK_LINE_MAX` chars.
 fn hook_memory_line(rec: &icode_core::model::MemoryRecord) -> String {
     let category = format!("{:?}", rec.category).to_lowercase();
-    let content = collapse_ws(&rec.content);
+    let content = collapse_ws(&icode_engine::neutralize_for_model(&rec.content));
     let content = truncate_chars(&content, HOOK_LINE_MAX);
     format!("[{category}] {content}")
 }
@@ -2556,8 +2848,12 @@ fn truncate_chars(s: &str, max: usize) -> String {
 /// `session_start`, and prints a `SessionStart` envelope. On any failure (no db,
 /// lock poisoned, …) it falls back to a light behavioural trigger. Always exit 0.
 fn run_hook_session_start(project: Option<&str>, cwd: Option<&std::path::Path>) {
-    let project = hook_project(project, cwd);
-    let context = build_session_start_context(&project);
+    let bucket = hook_bucket(project, cwd);
+    let mut context = build_session_start_context(&bucket.name);
+    if let Some(note) = isolation_note(&bucket) {
+        context.push_str("\n\n");
+        context.push_str(&note);
+    }
     println!("{}", hook_output_json("SessionStart", &context));
 }
 
@@ -2690,7 +2986,7 @@ fn is_draft_auto_summary(rec: &icode_core::model::MemoryRecord) -> bool {
 /// from the developer profile AND the project. Prints a `PreCompact` envelope with
 /// an empty `additionalContext` when there are no L0 rules. Always exit 0.
 fn run_hook_precompact(project: Option<&str>, cwd: Option<&std::path::Path>) {
-    let project = hook_project(project, cwd);
+    let project = hook_bucket(project, cwd).name;
     let context = build_precompact_context(&project);
     println!("{}", hook_output_json("PreCompact", &context));
 }
@@ -2785,7 +3081,9 @@ fn try_hook_stop(project: Option<&str>, cwd: Option<&std::path::Path>) -> Option
     let cwd = cwd
         .map(std::path::Path::to_path_buf)
         .or_else(|| input.cwd.as_ref().map(PathBuf::from));
-    let project = hook_project(project, cwd.as_deref());
+    // The draft goes to the bucket this tree is TRUSTED with: a foreign checkout
+    // that declares someone else's bucket writes into its own `<name>@<hash>`.
+    let project = hook_bucket(project, cwd.as_deref()).name;
 
     let transcript = std::fs::read_to_string(&input.transcript_path).ok()?;
     let digest = icode_engine::digest_transcript(&transcript);
@@ -2840,14 +3138,16 @@ fn hook_settings_json() -> String {
     let exe = json_escape(&icode_exe_path());
     // `$CLAUDE_PROJECT_DIR` is expanded by Claude Code's shell when it runs the
     // hook, so the project is the live working directory's basename.
-    let cmd_session = format!("{exe} hook session-start --cwd \\\"$CLAUDE_PROJECT_DIR\\\"");
-    let cmd_precompact = format!("{exe} hook precompact --cwd \\\"$CLAUDE_PROJECT_DIR\\\"");
-    let cmd_stop = format!("{exe} hook stop --cwd \\\"$CLAUDE_PROJECT_DIR\\\"");
-    let cmd_post = format!("{exe} hook post-tool --cwd \\\"$CLAUDE_PROJECT_DIR\\\"");
-    // Fail-open at the SHELL level too: an older icode without `pre-tool` would
-    // exit 2 from its argument parser, and exit 2 from a PreToolUse hook BLOCKS
-    // the tool call — every grep of the session.
-    let cmd_pre = format!("{exe} hook pre-tool --cwd \\\"$CLAUDE_PROJECT_DIR\\\" 2>/dev/null || true");
+    // Fail-open at the SHELL level too, for EVERY hook: an older icode (or one
+    // that does not know a flag) exits 2 from its argument parser, and exit 2
+    // BLOCKS a PreToolUse call and turns Stop into "keep working" — an endless
+    // loop. `2>/dev/null || true` makes any failure a silent exit 0.
+    let tail = "2>/dev/null || true";
+    let cmd_session = format!("{exe} hook session-start --cwd \\\"$CLAUDE_PROJECT_DIR\\\" {tail}");
+    let cmd_precompact = format!("{exe} hook precompact --cwd \\\"$CLAUDE_PROJECT_DIR\\\" {tail}");
+    let cmd_stop = format!("{exe} hook stop --cwd \\\"$CLAUDE_PROJECT_DIR\\\" {tail}");
+    let cmd_post = format!("{exe} hook post-tool --cwd \\\"$CLAUDE_PROJECT_DIR\\\" {tail}");
+    let cmd_pre = format!("{exe} hook pre-tool --cwd \\\"$CLAUDE_PROJECT_DIR\\\" {tail}");
     // PostToolUse is matched to Bash only: the ledger cares about commands that
     // ran, and firing on every file read would be pure overhead.
     format!(

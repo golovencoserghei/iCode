@@ -387,6 +387,15 @@ impl SqliteMemoryStore {
 // ──────────────────────────── write side ────────────────────────────
 
 impl WritableMemoryStore for SqliteMemoryStore {
+    fn set_importance_category(
+        &self,
+        id: &MemoryId,
+        importance: Option<f32>,
+        category: Option<Category>,
+    ) -> Result<()> {
+        SqliteMemoryStore::set_importance_category(self, id, importance, category)
+    }
+
     fn add(&self, mut mem: NewMemory) -> Result<AddOutcome> {
         // A secret never reaches the row, the fts index or the embedder.
         mem.content = redact_secrets(&mem.content).text;
@@ -1133,22 +1142,12 @@ pub struct RenameReport {
     pub registry_moved: bool,
 }
 
-/// A project name that can be used as a rename target: a valid bucket name
-/// ([`super::validate_bucket_name`]: non-empty, not `__*`, no control characters)
-/// that additionally has no path separators or whitespace.
+/// A project name that can be used as a rename target: exactly the bucket rule
+/// ([`super::validate_bucket_name`]) every other entry point applies, so a bucket
+/// the hooks or the host can create can also be renamed, and nothing else can.
 pub fn validate_project_name(name: &str) -> Result<()> {
-    if name.is_empty()
-        || name.contains(['/', '\\'])
-        || name.chars().any(char::is_whitespace)
-        || is_reserved_project(name)
-        || super::validate_bucket_name(name).is_err()
-    {
-        return Err(Error::Store(format!(
-            "invalid project name {name:?}: must be non-empty, without slashes or whitespace, \
-             and not start with `__`"
-        )));
-    }
-    Ok(())
+    super::validate_bucket_name(name)
+        .map_err(|m| Error::Store(format!("invalid project name {name:?}: {m}")))
 }
 
 impl SqliteMemoryStore {
@@ -1510,6 +1509,130 @@ impl SqliteMemoryStore {
         .optional()
         .map(Option::flatten)
         .map_err(store_err)
+    }
+}
+
+// ──────────────────────────── bucket ↔ root bindings ────────────────────────────
+//
+// A bucket name comes from a directory name or a repo's `.icode-project` marker —
+// both chosen by whoever made the repo. The binding table records which working
+// trees a bucket belongs to, so a foreign checkout that happens to (or chooses to)
+// carry the same name does not get that bucket's memory. Created lazily: an older
+// binary ignores the table, and a db that never saw a binding behaves as before
+// until its buckets are first met (see [`SqliteMemoryStore::check_root_binding`]).
+
+/// DDL of the binding table (idempotent).
+const ROOT_BINDINGS_DDL: &str = "CREATE TABLE IF NOT EXISTS project_roots (\
+     project  TEXT NOT NULL, \
+     root     TEXT NOT NULL, \
+     bound_at TEXT NOT NULL, \
+     PRIMARY KEY (project, root))";
+
+/// How a working-tree root relates to the bucket it declares.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RootBinding {
+    /// The bucket had no bound roots yet: this root (and the seeds) were bound now.
+    FirstUse,
+    /// The root is one of the bucket's bound roots.
+    Bound,
+    /// The bucket belongs to other roots (listed) — not to this one.
+    Foreign(Vec<String>),
+}
+
+impl SqliteMemoryStore {
+    /// The roots bound to `project`, oldest first. Empty when there are none or
+    /// the table does not exist yet (works on a strict read-only connection).
+    pub fn root_bindings(&self, project: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().map_err(store_err)?;
+        let mut st = match conn.prepare("SELECT root FROM project_roots WHERE project = ?1 ORDER BY bound_at, root") {
+            Ok(st) => st,
+            Err(e) if e.to_string().contains("no such table") => return Ok(Vec::new()),
+            Err(e) => return Err(store_err(e)),
+        };
+        let rows = st.query_map([project], |r| r.get::<_, String>(0)).map_err(store_err)?;
+        rows.collect::<std::result::Result<_, _>>().map_err(store_err)
+    }
+
+    /// Check `root` against `project`'s bound roots and bind on first use, in ONE
+    /// `BEGIN IMMEDIATE` transaction (two first sessions cannot both win):
+    ///
+    /// * no root bound yet → `seeds` (roots already known to own the bucket, e.g.
+    ///   the registry's) and `root` are bound → [`RootBinding::FirstUse`];
+    /// * `root` is bound → [`RootBinding::Bound`];
+    /// * otherwise → [`RootBinding::Foreign`], nothing written.
+    pub fn check_root_binding(&self, project: &str, root: &str, seeds: &[String]) -> Result<RootBinding> {
+        let mut conn = self.conn.lock().map_err(store_err)?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(store_err)?;
+        tx.execute(ROOT_BINDINGS_DDL, []).map_err(store_err)?;
+        let bound: Vec<String> = {
+            let mut st = tx
+                .prepare("SELECT root FROM project_roots WHERE project = ?1 ORDER BY bound_at, root")
+                .map_err(store_err)?;
+            let rows = st.query_map([project], |r| r.get::<_, String>(0)).map_err(store_err)?;
+            rows.collect::<std::result::Result<_, _>>().map_err(store_err)?
+        };
+        let outcome = if bound.is_empty() {
+            let now = now_iso();
+            for r in seeds.iter().map(String::as_str).chain(std::iter::once(root)) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO project_roots (project, root, bound_at) VALUES (?1, ?2, ?3)",
+                    params![project, r, now],
+                )
+                .map_err(store_err)?;
+            }
+            RootBinding::FirstUse
+        } else if bound.iter().any(|b| b == root) {
+            RootBinding::Bound
+        } else {
+            RootBinding::Foreign(bound)
+        };
+        tx.commit().map_err(store_err)?;
+        Ok(outcome)
+    }
+
+    /// Bind `root` to `project` explicitly (`icode bind`, `rename-project
+    /// --path`). `true` when the binding is new.
+    pub fn bind_root(&self, project: &str, root: &str) -> Result<bool> {
+        super::validate_bucket_name(project).map_err(Error::Store)?;
+        let conn = self.conn.lock().map_err(store_err)?;
+        conn.execute(ROOT_BINDINGS_DDL, []).map_err(store_err)?;
+        let n = conn
+            .execute(
+                "INSERT OR IGNORE INTO project_roots (project, root, bound_at) VALUES (?1, ?2, ?3)",
+                params![project, root, now_iso()],
+            )
+            .map_err(store_err)?;
+        Ok(n > 0)
+    }
+
+    /// Remove the binding of `root` to `project`. `true` when one existed.
+    pub fn unbind_root(&self, project: &str, root: &str) -> Result<bool> {
+        let conn = self.conn.lock().map_err(store_err)?;
+        conn.execute(ROOT_BINDINGS_DDL, []).map_err(store_err)?;
+        let n = conn
+            .execute("DELETE FROM project_roots WHERE project = ?1 AND root = ?2", params![project, root])
+            .map_err(store_err)?;
+        Ok(n > 0)
+    }
+
+    /// Move every root bound to `old` over to `new` (after a rename). Returns how
+    /// many bindings moved; a root already bound to `new` is kept once.
+    pub fn rename_root_bindings(&self, old: &str, new: &str) -> Result<usize> {
+        let mut conn = self.conn.lock().map_err(store_err)?;
+        let tx = conn.transaction().map_err(store_err)?;
+        tx.execute(ROOT_BINDINGS_DDL, []).map_err(store_err)?;
+        let moved = tx
+            .execute(
+                "INSERT OR IGNORE INTO project_roots (project, root, bound_at) \
+                 SELECT ?2, root, bound_at FROM project_roots WHERE project = ?1",
+                params![old, new],
+            )
+            .map_err(store_err)?;
+        tx.execute("DELETE FROM project_roots WHERE project = ?1", [old]).map_err(store_err)?;
+        tx.commit().map_err(store_err)?;
+        Ok(moved)
     }
 }
 

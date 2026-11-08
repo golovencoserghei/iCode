@@ -66,9 +66,25 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         // `password = hunter2x`, `API_KEY: "…"`, `пароль: …`. The value must look
         // like a credential (see `credential_like`), so `token: String` or
         // `api_key = cfg.api_key` in a code memory is left alone.
+        //
+        // The key may carry a prefix (`DB_PASSWORD`, `PGPASSWORD`, `db.password`,
+        // `GITHUB_TOKEN`, `x-api-key`) — those are what env files and configs
+        // actually say — but no suffix (`password_hash`, `token_count` are not
+        // secrets). A value of 6+ characters is enough (`password=hunter2`).
         rule(
             "assigned-secret",
-            r#"(?i)\b(?:password|passwd|pwd|passphrase|secret|token|api[_\-]?key|access[_\-]?key|private[_\-]?key|client[_\-]?secret|пароль)\b["']?\s*[:=]\s*["']?(?P<v>[^\s"'`,;]{8,})"#,
+            r#"(?i)(?:\b|[A-Za-z0-9]*[_.\-]|\b[A-Za-z0-9]*)(?:password|passwd|pwd|passphrase|secret|token|api[_\-]?key|access[_\-]?key|private[_\-]?key|client[_\-]?secret|пароль)\b["']?\s*[:=]\s*["']?(?P<v>[^\s"'`,;]{6,})"#,
+        ),
+        // CLI flags: `--password hunter2x`, `--token ghx…`, `--api-key=…` (the `=`
+        // form is covered above).
+        rule(
+            "flag-secret",
+            r#"(?i)(?:^|\s)--?(?:password|passwd|pass|passphrase|secret|token|api-key|apikey|access-key|client-secret)\s+["']?(?P<v>[^\s"'`,;-][^\s"'`,;]{5,})"#,
+        ),
+        // `Authorization: Bearer <opaque token>` / `Basic <base64>`.
+        rule(
+            "bearer-token",
+            r"(?i)\b(?:bearer|basic)\s+(?P<v>[A-Za-z0-9._~+/\-]{16,}=*)",
         ),
     ]
 });
@@ -95,7 +111,7 @@ impl Redaction {
 /// `os.environ["X"]`, `{required: true}`, `cfg.api_key`), which code memories are
 /// full of. `[` also keeps an already-redacted value from being redacted again.
 fn credential_like(v: &str) -> bool {
-    if v.contains(['(', '<', '[', '{']) || v.starts_with('$') {
+    if v.contains(['(', ')', '<', '>', '[', ']', '{', '}']) || v.starts_with('$') {
         return false;
     }
     let dotted_path = v.contains('.')
@@ -122,7 +138,8 @@ pub fn redact_secrets(text: &str) -> Redaction {
             let whole = c.get(0).expect("group 0 always present");
             match c.name("v") {
                 Some(v) => {
-                    if r.kind == "assigned-secret" && !credential_like(v.as_str()) {
+                    let checked = matches!(r.kind, "assigned-secret" | "flag-secret" | "bearer-token");
+                    if checked && !credential_like(v.as_str()) {
                         return whole.as_str().to_string();
                     }
                     hits += 1;
@@ -205,6 +222,41 @@ mod tests {
         assert_eq!(r.text, "prod: PASSWORD=[REDACTED:assigned-secret], user=root");
         let r = redact_secrets("пароль: Hunter2Hunter2");
         assert_eq!(r.text, "пароль: [REDACTED:assigned-secret]");
+    }
+
+    #[test]
+    fn key_value_pairs_with_prefixed_keys_and_short_values_are_caught() {
+        for (text, want) in [
+            ("password=hunter2", "password=[REDACTED:assigned-secret]"),
+            ("passwd: qwe12345", "passwd: [REDACTED:assigned-secret]"),
+            ("secret=s3cr3t-value", "secret=[REDACTED:assigned-secret]"),
+            ("token=abc123def456", "token=[REDACTED:assigned-secret]"),
+            ("DB_PASSWORD=Xk9mQ2zz", "DB_PASSWORD=[REDACTED:assigned-secret]"),
+            ("PGPASSWORD=Xk9mQ2zz psql", "PGPASSWORD=[REDACTED:assigned-secret] psql"),
+            ("GITHUB_TOKEN: a1b2c3d4e5", "GITHUB_TOKEN: [REDACTED:assigned-secret]"),
+            ("db.password = 'pa55word!'", "db.password = '[REDACTED:assigned-secret]'"),
+            (r#"{"password":"Xk9mQ2zz"}"#, r#"{"password":"[REDACTED:assigned-secret]"}"#),
+            ("mysql --password Xk9mQ2zz -h db", "mysql --password [REDACTED:flag-secret] -h db"),
+            ("curl -H 'Authorization: Bearer abcDEF123456ghiJKL789'", "curl -H 'Authorization: Bearer [REDACTED:bearer-token]'"),
+        ] {
+            assert_eq!(redact_secrets(text).text, want, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn prose_about_passwords_is_left_alone() {
+        for text in [
+            "the password is stored in the vault, never in the repo",
+            "пароль хранится в менеджере паролей, токен обновляется раз в час",
+            "reset the password: open Settings and press Reset",
+            "password_hash = argon2(password)",
+            "token_count=12345678 per request",
+            "use --password-stdin instead of --password",
+            "the bearer of bad news",
+            "secret: see vault entry",
+        ] {
+            assert!(redact_secrets(text).is_clean(), "false positive on {text:?}: {:?}", redact_secrets(text).text);
+        }
     }
 
     #[test]
