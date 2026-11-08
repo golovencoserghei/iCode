@@ -375,6 +375,7 @@ fn op_project(args: &Map<String, Value>) -> HostResult {
     let binding = match &b.trust {
         super::Trust::Bound => "bound",
         super::Trust::FirstUse => "first-use",
+        super::Trust::SameOwner => "same-owner",
         super::Trust::Foreign(_) => "foreign",
         super::Trust::Unverified => "unverified",
         super::Trust::NoStore => "unbound",
@@ -409,7 +410,7 @@ fn host_bucket(dir: &Path) -> Result<super::TrustedBucket, HostError> {
     drop(store);
     // …and only a tree that is trusted but not yet recorded opens the db for
     // writing, best-effort: if that fails, the read decision stands.
-    if matches!(decided.trust, super::Trust::FirstUse) {
+    if matches!(decided.trust, super::Trust::FirstUse | super::Trust::SameOwner) {
         if let Ok(base) = open_write() {
             return Ok(super::bind_bucket(&base, b));
         }

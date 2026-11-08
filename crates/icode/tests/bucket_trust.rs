@@ -250,6 +250,50 @@ fn repo_with_origin(dir: &Path, url: &str) -> PathBuf {
 }
 
 #[test]
+fn repos_of_the_same_owner_share_a_marker_bucket_in_any_start_order() {
+    // Three of one person's repos share `Suite` by marker; their origins differ in
+    // form (scp-like, https, ssh://) and host case, not in host + owner.
+    let urls = [
+        "git@github.com:Alice/suite-core.git",
+        "https://GitHub.com/alice/suite-app",
+        "ssh://git@github.com/alice/suite-cli.git",
+    ];
+    for first in 0..urls.len() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let db = db(&home);
+        seed(&db, "mem_S1__Suite", "Suite", SECRET);
+        let roots: Vec<PathBuf> = urls
+            .iter()
+            .enumerate()
+            .map(|(i, u)| {
+                let r = repo_with_origin(&tmp.path().join(format!("r{i}")), u);
+                std::fs::write(r.join(".icode-project"), "Suite\n").unwrap();
+                r
+            })
+            .collect();
+        let order: Vec<usize> = (0..urls.len()).map(|k| (first + k) % urls.len()).collect();
+        for i in order {
+            let out = session_start(&home, &roots[i]);
+            assert!(out.contains(SECRET), "start order from {first}: {} isolated: {out}", roots[i].display());
+        }
+        // Someone else's clone with the same marker stays out, and so does a tree
+        // with no remote at all.
+        let evil = repo_with_origin(&tmp.path().join("evil"), "git@github.com:mallory/suite-core.git");
+        std::fs::write(evil.join(".icode-project"), "Suite\n").unwrap();
+        let bare = repo(&tmp.path().join("no-remote"));
+        std::fs::write(bare.join(".icode-project"), "Suite\n").unwrap();
+        for t in [&evil, &bare] {
+            let out = session_start(&home, t);
+            assert!(!out.contains(SECRET) && out.contains("Suite@"), "{}: {out}", t.display());
+        }
+        let (list, _, _) = icode(&home, &["bind", "Suite", "--list"]);
+        assert_eq!(list.lines().count(), 3, "{list}");
+    }
+}
+
+#[test]
 fn a_locked_or_read_only_db_never_shards_a_bound_tree() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
@@ -258,12 +302,14 @@ fn a_locked_or_read_only_db_never_shards_a_bound_tree() {
     seed(&db, "mem_V1__Victim", "Victim", SECRET);
     let victim = repo_with_origin(&tmp.path().join("Victim"), "git@github.com:alice/victim.git");
     assert!(session_start(&home, &victim).contains(SECRET));
+    let sibling = repo_with_origin(&tmp.path().join("sib"), "git@github.com:alice/victim-tool.git");
+    std::fs::write(sibling.join(".icode-project"), "Victim\n").unwrap();
 
     // Another writer holds BEGIN IMMEDIATE for the whole call.
     let conn = rusqlite::Connection::open(&db).unwrap();
     conn.execute_batch("BEGIN IMMEDIATE").unwrap();
     let wt = worktree(&victim, &tmp.path().join("Victim-wt"));
-    for tree in [&victim, &wt] {
+    for tree in [&victim, &wt, &sibling] {
         let t = std::time::Instant::now();
         let out = session_start(&home, tree);
         let ms = t.elapsed().as_millis();

@@ -2554,6 +2554,9 @@ enum Trust {
     FirstUse,
     /// One of the bucket's bound roots.
     Bound,
+    /// Not bound yet, but its git `origin` has the same host + owner as a bound
+    /// root (or the registry root) of the bucket: trusted, and bound now.
+    SameOwner,
     /// The declared bucket belongs to OTHER roots (listed): this tree gets its own
     /// `<name>@<hash>` bucket instead.
     Foreign(Vec<String>),
@@ -2643,12 +2646,22 @@ const BIND_WRITE_BUSY_MS: u64 = 50;
 /// waits behind a writer, and a read-only db still answers):
 ///
 /// * the root is bound → trusted;
+/// * its git `origin` has the same host + owner as a root already bound to the
+///   bucket (or the bucket's registry root) → trusted, and bound. One person's
+///   repos that share a bucket by marker (`VibeCode` across FlowCode, iCode,
+///   vcode-cli and their clones) live under one owner; a `git clone` of someone
+///   else's repo that carries the same marker does not;
 /// * no root bound yet → first use: adopted (with the registry root);
 /// * otherwise → foreign: its own `<name>@<hash>` bucket.
 ///
 /// Only then is the binding written, with a short busy timeout. A failed write
-/// changes nothing about the decision: a db error must never turn a bound
-/// root into an isolated shard (only a failed READ fails closed).
+/// changes nothing about the decision: a db error must never turn a bound or
+/// owner-matched root into an isolated shard (only a failed READ fails closed).
+///
+/// Residual risk: the owner comes from `.git/config`, which is a local file. A
+/// tarball or copied directory that ships its own `.git/config` with a forged
+/// `origin` pointing at the victim's owner passes the owner check. A real
+/// `git clone` cannot do that — its origin is the URL it was cloned from.
 fn bind_bucket(store: &icode_engine::SqliteMemoryStore, mut b: TrustedBucket) -> TrustedBucket {
     let Some(root) = b.root.clone() else {
         return b;
@@ -2662,6 +2675,17 @@ fn bind_bucket(store: &icode_engine::SqliteMemoryStore, mut b: TrustedBucket) ->
         return b;
     }
     let seeds = bucket_seeds(store, &b.declared);
+    let owner = git_origin_owner(&root);
+    let same_owner = |roots: &[String]| {
+        owner.is_some() && roots.iter().any(|r| git_origin_owner(std::path::Path::new(r)) == owner)
+    };
+    if same_owner(&bound) || same_owner(&seeds) {
+        let mut roots = seeds;
+        roots.push(root_s);
+        let _ = store.bind_roots(&b.declared, &roots, false, BIND_WRITE_BUSY_MS);
+        b.trust = Trust::SameOwner;
+        return b;
+    }
     if !bound.is_empty() {
         return isolate(b, Trust::Foreign(bound));
     }
@@ -2676,10 +2700,80 @@ fn bind_bucket(store: &icode_engine::SqliteMemoryStore, mut b: TrustedBucket) ->
         // Another root adopted the bucket between our read and our write.
         Ok(false) => match store.root_bindings(&b.declared) {
             Ok(now) if now.contains(&root_s) => TrustedBucket { trust: Trust::Bound, ..b },
+            Ok(now) if same_owner(&now) => {
+                let _ = store.bind_roots(&b.declared, &[root_s], false, BIND_WRITE_BUSY_MS);
+                TrustedBucket { trust: Trust::SameOwner, ..b }
+            }
             Ok(now) => isolate(b, Trust::Foreign(now)),
             Err(_) => isolate(b, Trust::Unverified),
         },
     }
+}
+
+/// The `(host, owner)` of a working tree's git `origin`, lower-cased: from
+/// `git@host:owner/repo(.git)`, `ssh://[user@]host[:port]/owner/repo`,
+/// `https://[user@]host[:port]/owner/repo` (and `git://`, `http://`). `None`
+/// without a readable config, an origin, or an owner segment.
+fn git_origin_owner(root: &std::path::Path) -> Option<(String, String)> {
+    let config = std::fs::read_to_string(git_config_path(root)?).ok()?;
+    let mut in_origin = false;
+    for line in config.lines() {
+        let l = line.trim();
+        if l.starts_with('[') {
+            let header: String = l.chars().filter(|c| !c.is_whitespace()).collect();
+            in_origin = header.eq_ignore_ascii_case("[remote\"origin\"]");
+            continue;
+        }
+        if !in_origin {
+            continue;
+        }
+        if let Some((k, v)) = l.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("url") {
+                return remote_owner(v.trim().trim_matches('"'));
+            }
+        }
+    }
+    None
+}
+
+/// `<root>/.git/config`, following a `.git` FILE (`gitdir:` + `commondir`).
+fn git_config_path(root: &std::path::Path) -> Option<PathBuf> {
+    let dot_git = root.join(".git");
+    let meta = std::fs::metadata(&dot_git).ok()?;
+    if meta.is_dir() {
+        return Some(dot_git.join("config"));
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let gitdir = text.lines().find_map(|l| l.trim().strip_prefix("gitdir:"))?.trim();
+    let gitdir = root.join(gitdir);
+    let common = match std::fs::read_to_string(gitdir.join("commondir")) {
+        Ok(rel) => gitdir.join(rel.trim()),
+        Err(_) => gitdir,
+    };
+    Some(common.join("config"))
+}
+
+/// `(host, owner)` of a remote URL, lower-cased (see [`git_origin_owner`]).
+fn remote_owner(url: &str) -> Option<(String, String)> {
+    let (host, path) = if let Some((_, rest)) = url.split_once("://") {
+        let (authority, path) = rest.split_once('/')?;
+        let host = authority.rsplit('@').next()?;
+        let host = host.split(':').next()?;
+        (host, path)
+    } else {
+        // scp-like: [user@]host:owner/repo
+        let (authority, path) = url.split_once(':')?;
+        if authority.contains('/') {
+            return None; // a local path, not a remote
+        }
+        (authority.rsplit('@').next()?, path)
+    };
+    let owner = path.trim_start_matches('/').split('/').next()?;
+    let repo_follows = path.trim_start_matches('/').split('/').nth(1).is_some_and(|r| !r.is_empty());
+    if host.is_empty() || owner.is_empty() || !repo_follows {
+        return None;
+    }
+    Some((host.to_ascii_lowercase(), owner.to_lowercase()))
 }
 
 /// [`declared_bucket`] checked against `store`'s bindings when a check applies.
@@ -3193,6 +3287,30 @@ fn hook_settings_json() -> String {
     format!(
         "{{\n  \"hooks\": {{\n    \"SessionStart\": [\n      {{\n        \"hooks\": [\n          {{ \"type\": \"command\", \"command\": \"{cmd_session}\" }}\n        ]\n      }}\n    ],\n    \"PreCompact\": [\n      {{\n        \"hooks\": [\n          {{ \"type\": \"command\", \"command\": \"{cmd_precompact}\" }}\n        ]\n      }}\n    ],\n    \"Stop\": [\n      {{\n        \"hooks\": [\n          {{ \"type\": \"command\", \"command\": \"{cmd_stop}\" }}\n        ]\n      }}\n    ],\n    \"PreToolUse\": [\n      {{\n        \"matcher\": \"Grep|Bash\",\n        \"hooks\": [\n          {{ \"type\": \"command\", \"command\": \"{cmd_pre}\" }}\n        ]\n      }}\n    ],\n    \"PostToolUse\": [\n      {{\n        \"matcher\": \"Bash\",\n        \"hooks\": [\n          {{ \"type\": \"command\", \"command\": \"{cmd_post}\" }}\n        ]\n      }}\n    ]\n  }}\n}}"
     )
+}
+
+#[cfg(test)]
+mod remote_owner_tests {
+    use super::remote_owner;
+
+    #[test]
+    fn remote_urls_reduce_to_host_and_owner() {
+        let want = Some(("github.com".to_string(), "golovencoserghei".to_string()));
+        for url in [
+            "git@github.com:golovencoserghei/FlowCode.git",
+            "git@GitHub.com:golovencoserghei/iCode",
+            "https://github.com/golovencoserghei/vcode-cli.git",
+            "https://user:tok@github.com:443/GolovencoSerghei/x",
+            "ssh://git@github.com/golovencoserghei/x.git",
+            "ssh://git@github.com:22/golovencoserghei/x",
+            "git://github.com/golovencoserghei/x",
+        ] {
+            assert_eq!(remote_owner(url), want, "{url}");
+        }
+        for url in ["/srv/git/x.git", "../x", "git@github.com:onlyowner", "https://github.com/", ""] {
+            assert_eq!(remote_owner(url), None, "{url}");
+        }
+    }
 }
 
 #[cfg(test)]
