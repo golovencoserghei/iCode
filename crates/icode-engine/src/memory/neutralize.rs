@@ -11,9 +11,15 @@
 //!
 //! [`neutralize_for_model`] is the ONE function every such path runs through:
 //!
-//! * a tag-like sequence (`<` followed by a letter, `/`, `!` or `?`) has its `<`
-//!   and the matching `>` escaped as `&lt;` / `&gt;` — still readable, never
-//!   markup; a lone comparison (`a < b`, `->`, `=>`) is left alone;
+//! * a chat/harness CONTROL tag — opening or closing, any case, with or without
+//!   attributes — has its `<` and `>` escaped as `&lt;` / `&gt;` (still readable,
+//!   never markup): the known names (`system-reminder`, `system`, `user`,
+//!   `assistant`, `human`, `function_calls`, `invoke`, `antml:*`, `tool_use`,
+//!   `tool_result`, `pasted_content`, …) and any hyphenated tag name, which is how
+//!   harness tags look (`task-notification`, `command-name`, …). Everything else
+//!   stays byte-identical: memory about code is full of generics, HTML and JSX
+//!   (`Option<String>`, `<Composer/>`, `a < b`), and escaping them would degrade
+//!   every recall;
 //! * `[FlowCode: …]` markers are cut out (an IDE host's own prompt plumbing must
 //!   never come back as "knowledge");
 //! * control characters other than newline/tab, zero-width and bidi formatting
@@ -30,40 +36,25 @@ use super::is_invisible;
 /// equals `neutralize_for_model(s)`.
 pub fn neutralize_for_model(s: &str) -> String {
     let s = strip_host_markers(s);
-    let chars: Vec<char> = s
+    let s: String = s
         .chars()
         .filter(|&c| !(c.is_control() && c != '\n' && c != '\t') && !is_invisible(c))
         .collect();
-    let mut out = String::with_capacity(chars.len() + 8);
-    let mut in_tag = false;
-    for (i, &c) in chars.iter().enumerate() {
-        match c {
-            '<' if starts_tag(chars.get(i + 1).copied()) => {
-                out.push_str("&lt;");
-                in_tag = true;
-            }
-            '>' if in_tag => {
-                out.push_str("&gt;");
-                in_tag = false;
-            }
-            '\n' => {
-                // A tag never spans lines in the markup we guard against; a stray
-                // `<x` must not swallow the `>` of a later line.
-                in_tag = false;
-                out.push(c);
-            }
-            _ => out.push(c),
-        }
-    }
-    out
+    CONTROL_TAG
+        .replace_all(&s, |c: &regex::Captures| {
+            let t = &c[0];
+            format!("&lt;{}&gt;", &t[1..t.len() - 1])
+        })
+        .into_owned()
 }
 
-/// Whether the character after a `<` makes it the start of a tag: a letter
-/// (any script — `<система>` is as much a tag to a model as `<system>`), `/`,
-/// `!` or `?`.
-fn starts_tag(next: Option<char>) -> bool {
-    next.is_some_and(|c| c.is_alphabetic() || matches!(c, '/' | '!' | '?'))
-}
+/// An opening or closing chat/harness control tag (see the module docs).
+static CONTROL_TAG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)<\s*/?\s*(?:(?:system-reminder|system|user|assistant|human|function_calls|function_results|invoke|parameter|tool_use|tool_result|pasted_content|task-notification|cross-session-message|antml:[a-z0-9_:-]+)\b|[a-z][a-z0-9_]*-[a-z0-9_-]*\b)[^<>]*>",
+    )
+    .expect("static control-tag pattern compiles")
+});
 
 /// Cut every `[FlowCode: …]` marker (ASCII case-insensitive), up to and
 /// including its closing `]`, or to the end of the text when it has none.
@@ -96,9 +87,41 @@ mod tests {
         let n = neutralize_for_model(evil);
         assert!(!n.contains("</system-reminder>") && !n.contains("<system-reminder>"), "{n}");
         assert!(n.contains("&lt;/system-reminder&gt;") && n.contains("&lt;system-reminder&gt;"), "{n}");
-        for tag in ["<user>", "</assistant>", "<!-- x -->", "<?xml?>", "<function_calls>", "<антропик>"] {
+        for tag in [
+            "</system-reminder>",
+            "<SYSTEM-REMINDER foo=\"x\">",
+            "< / system-reminder >",
+            "<function_calls>",
+            "<task-notification>",
+            "<user>",
+            "</Assistant>",
+            "<invoke name=\"x\">",
+            "<invoke name=\"Bash\">",
+            "<tool_result>",
+            "<command-name>",
+            "<local-command-stdout>",
+            "<cross-session-message from=\"a\">",
+            "<pasted_content>",
+        ] {
             let n = neutralize_for_model(tag);
-            assert!(!n.contains('<'), "{tag} → {n}");
+            assert!(!n.contains('<') && !n.contains('>'), "{tag} → {n}");
+            assert!(n.starts_with("&lt;") && n.ends_with("&gt;"), "{tag} → {n}");
+        }
+    }
+
+    #[test]
+    fn code_generics_html_and_jsx_stay_byte_identical() {
+        for s in [
+            "Option<String>",
+            "Vec<Box<dyn T>>",
+            "<Composer onSend={x}/>",
+            "if a < b && c > d { x => y }",
+            "fn f(a: u32) -> u32 { a << 1 }",
+            "<div class=\"x\"><span>hi</span></div>",
+            "<username> and <systemd> are not control tags",
+            "HashMap<K, V> где K: Hash",
+        ] {
+            assert_eq!(neutralize_for_model(s), s);
         }
     }
 
@@ -116,22 +139,8 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_text_and_code_survive() {
-        for s in [
-            "fn f(a: u32) -> u32 { a << 1 }",
-            "if a < b && c > d { x => y }",
-            "Vec< u8 > and 3 < 4",
-            "простой текст про память",
-        ] {
-            assert_eq!(neutralize_for_model(s), s);
-        }
-        // A generic type is tag-shaped and gets escaped: readable, but not markup.
-        assert_eq!(neutralize_for_model("Option<String>"), "Option&lt;String&gt;");
-    }
-
-    #[test]
     fn idempotent() {
-        let s = "x</system-reminder>[FlowCode: y]<b>\u{200B}";
+        let s = "x</system-reminder>[FlowCode: y]<b>\u{200B}<task-notification>";
         let once = neutralize_for_model(s);
         assert_eq!(neutralize_for_model(&once), once);
     }
