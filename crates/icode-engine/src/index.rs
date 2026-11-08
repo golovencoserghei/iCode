@@ -304,6 +304,11 @@ pub fn index_path(root: &Path, store: &SqliteCodeStore) -> Result<IndexStats> {
     let mut stats = IndexStats::default();
     let max_bytes = max_file_bytes();
     let force = force_reindex();
+    // Lets `serve` tell a pass of THIS iCode that was cut short from an index an
+    // older iCode left without either stamp (best-effort: a read-only store skips it).
+    if !store.index_complete() && !store.index_started() {
+        let _ = store.mark_index_started();
+    }
 
     // Deterministic order: writes below land in sorted-path order regardless of the
     // parallel parse, so function/chunk rowids come out reproducible.

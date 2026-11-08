@@ -31,6 +31,12 @@ use super::{store_err, SqliteCodeStore};
 /// crashed): the graph is a fragment, not a re-syncable snapshot.
 pub const INDEX_COMPLETE_KEY: &str = "index_complete";
 
+/// `meta` key stamped when a full pass STARTS on a store that has no
+/// [`INDEX_COMPLETE_KEY`] yet. With it, a missing completion stamp means a pass
+/// of this iCode was cut short; without it, the files came from an older iCode
+/// that never wrote either stamp — not an interruption.
+pub const INDEX_STARTED_KEY: &str = "index_started";
+
 /// How long an open waits for another process's open (or rebuild) to finish
 /// before going ahead without the lock. A holder only keeps it for the schema
 /// check + build, so this is a stuck process, not a slow one.
@@ -321,6 +327,25 @@ impl SqliteCodeStore {
         let Ok(conn) = self.conn.lock() else { return false };
         conn.query_row("SELECT 1 FROM meta WHERE key = ?1", [INDEX_COMPLETE_KEY], |_| Ok(()))
             .is_ok()
+    }
+
+    /// Whether a full pass of an iCode that writes [`INDEX_STARTED_KEY`] ever
+    /// started on this db.
+    pub fn index_started(&self) -> bool {
+        let Ok(conn) = self.conn.lock() else { return false };
+        conn.query_row("SELECT 1 FROM meta WHERE key = ?1", [INDEX_STARTED_KEY], |_| Ok(()))
+            .is_ok()
+    }
+
+    /// Stamp [`INDEX_STARTED_KEY`] (start of a full pass), once.
+    pub fn mark_index_started(&self) -> Result<()> {
+        let conn = self.conn.lock().map_err(store_err)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES (?1, '1')",
+            rusqlite::params![INDEX_STARTED_KEY],
+        )
+        .map_err(store_err)?;
+        Ok(())
     }
 
     /// Stamp [`INDEX_COMPLETE_KEY`] (end of a successful full pass).

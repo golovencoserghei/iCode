@@ -269,8 +269,11 @@ fn only_a_finished_pass_stamps_the_index_complete() {
     assert!(store.stats().unwrap().files > 0);
     assert!(!store.index_complete(), "a partial first pass must not read as complete");
 
+    // Rows without either stamp: what an older iCode left, not an interruption.
+    assert!(!store.index_started(), "no pass of this iCode started yet");
     index_path(&root, &store).unwrap();
     assert!(store.index_complete());
+    assert!(store.index_started(), "the pass stamped its start");
     drop(store);
     assert!(SqliteCodeStore::open(&root).unwrap().index_complete(), "the stamp is persisted");
 }

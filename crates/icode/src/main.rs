@@ -1534,7 +1534,12 @@ fn run_serve(path: Option<PathBuf>) -> anyhow::Result<()> {
         let has_files = store.stats().map(|s| s.files > 0).unwrap_or(false);
         let already_indexed = has_files && store.index_complete();
         if has_files && !already_indexed {
-            eprintln!("icode serve: the index was never completed (an earlier first pass was cut short) — re-running it");
+            if store.index_started() {
+                eprintln!("icode serve: the index was never completed (an earlier first pass was cut short) — re-running it");
+            } else {
+                // Files but neither stamp: written by an iCode that predates them.
+                eprintln!("icode serve: index from an older iCode — one full pass to bring it up to date");
+            }
         }
         let (signal, sync_handle) = icode_serve::mcp::sync_channel();
         let sync_handle = if already_indexed {
