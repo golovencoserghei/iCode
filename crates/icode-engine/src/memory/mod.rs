@@ -8,6 +8,7 @@
 //! STANDALONE fts5 index (not external-content) since the owning id is textual.
 
 pub mod curate;
+pub mod neutralize;
 pub mod ranking;
 pub mod redact;
 pub mod sanitizer;
@@ -108,6 +109,7 @@ pub fn project_marker(root: &std::path::Path) -> Option<String> {
     ok.then(|| name.to_string())
 }
 
+pub use neutralize::neutralize_for_model;
 pub use curate::{curate, Archived, CurateConfig, CurateReport, DuplicatePair};
 pub use ranking::{effective_score, is_l0, rank};
 pub use redact::{redact_secrets, Redaction};

@@ -526,6 +526,29 @@ fn op_memory_update(args: &Map<String, Value>) -> HostResult {
         let store = open_read()?.ok_or_else(|| fail("not_found", format!("no memory {id}")))?;
         owned_record(&store, &project, &id)?
     };
+    // Promotion to L0 is not a host operation: an L0 record is re-injected into
+    // EVERY session and after every compaction, forever, so one click in a panel
+    // (or one forged request) must not be able to make any text — a recalled
+    // README line, a Stop-hook digest — permanent prompt. L0 rules are set
+    // through the agent's memory tools / the developer profile. Editing a record
+    // that already is L0 (or demoting it) stays allowed.
+    {
+        let cfg = icode_core::config::RankingConfig::default();
+        let mut after = current.clone();
+        if let Some(i) = importance {
+            after.importance = i as f32;
+        }
+        if let Some(t) = &tags {
+            after.tags = t.clone();
+        }
+        if icode_engine::is_l0(&after, &cfg) && !icode_engine::is_l0(&current, &cfg) {
+            return Err(fail(
+                "bad_args",
+                "promoting a memory to L0 (importance 5, or 4+ with an l0/always-on/critical tag) \
+                 is not allowed through the host",
+            ));
+        }
+    }
     let content = content.filter(|c| *c != current.content);
     let base = if content.is_some() { open_write_embedding()? } else { open_write()? };
     // Re-check under the write connection: the record may have moved meanwhile.
@@ -925,6 +948,8 @@ fn op_recall(args: &Map<String, Value>) -> HostResult {
         }
         used += len;
         let mut item = scored_json(&rec, score, now);
+        // The block lands in the agent's prompt: no stored text may carry markup.
+        item["content"] = json!(icode_engine::neutralize_for_model(&rec.content));
         item["bm25"] = json!(bm25.map(|b| (b * 1000.0).round() / 1000.0));
         item["distance"] = json!(distance.map(|d| (f64::from(d) * 1000.0).round() / 1000.0));
         items.push(item);

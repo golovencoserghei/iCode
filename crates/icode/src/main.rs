@@ -2290,10 +2290,12 @@ fn hook_output_json(event: &str, context: &str) -> String {
 }
 
 /// One-line summary of a memory for the injected context: `[category] content`,
+/// neutralised ([`icode_engine::neutralize_for_model`]: no tag can close or open
+/// the harness's `<system-reminder>` block, no `[FlowCode: …]` marker), then
 /// whitespace-collapsed and truncated to `HOOK_LINE_MAX` chars.
 fn hook_memory_line(rec: &icode_core::model::MemoryRecord) -> String {
     let category = format!("{:?}", rec.category).to_lowercase();
-    let content = collapse_ws(&rec.content);
+    let content = collapse_ws(&icode_engine::neutralize_for_model(&rec.content));
     let content = truncate_chars(&content, HOOK_LINE_MAX);
     format!("[{category}] {content}")
 }
