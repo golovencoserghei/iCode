@@ -174,6 +174,9 @@ pub struct SqliteCodeStore {
     /// by its OWN mutex — never held together with `conn` — so reading the cache
     /// never blocks a db write and vice-versa. `None` until first materialized.
     adjacency_cache: Mutex<Option<(u64, Arc<CachedAdjacency>)>>,
+    /// Opened read-only because the index could not be written (read-only file
+    /// system, no permission): reads work, every write fails.
+    read_only: bool,
     /// Test-only tally of how many times the adjacency was rebuilt from SQL (a
     /// cache HIT does not increment it), so tests can prove the cache is used.
     #[cfg(test)]
@@ -224,6 +227,7 @@ impl SqliteCodeStore {
             cache_conn: None,
             graph_epoch: AtomicU64::new(0),
             adjacency_cache: Mutex::new(None),
+            read_only: true,
             #[cfg(test)]
             rebuild_count: AtomicU64::new(0),
         }))
@@ -274,7 +278,10 @@ impl SqliteCodeStore {
         let cache = Arc::new(Mutex::new(conn));
         // Fold this project's local cache into the shared one (once) so chunks
         // already embedded here are not re-embedded after the switch.
-        self.migrate_local_cache_into(&cache)?;
+        // Nothing to fold out of an index we cannot write (the fold stamps a flag).
+        if !self.read_only {
+            self.migrate_local_cache_into(&cache)?;
+        }
         self.cache_conn = Some(cache);
         Ok(self)
     }
@@ -1770,12 +1777,18 @@ impl SqliteCodeStore {
             }
         }
         // Stamp the schema generation so a future incompatible version is detected.
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(store_err)?;
+        // Only when it differs: a write on every open made an index on a read-only
+        // file system (or a full disk) impossible to open at all.
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(store_err)?;
+        if version != SCHEMA_VERSION {
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(store_err)?;
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             cache_conn: None,
             graph_epoch: AtomicU64::new(0),
             adjacency_cache: Mutex::new(None),
+            read_only: false,
             #[cfg(test)]
             rebuild_count: AtomicU64::new(0),
         })

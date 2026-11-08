@@ -187,7 +187,8 @@ fn sweep_stale_rebuilds(dir: &Path) {
     }
 }
 
-/// [`SqliteCodeStore::open`]: lock, rebuild if the schema is absent or stale, open.
+/// [`SqliteCodeStore::open`]: lock, rebuild if the schema is absent or stale,
+/// open; fall back to a read-only handle when the index cannot be written.
 pub(crate) fn open_project_store(root: &Path) -> Result<SqliteCodeStore> {
     let dir = root.join(".icode");
     let db_path = dir.join("index.db");
@@ -200,7 +201,61 @@ pub(crate) fn open_project_store(root: &Path) -> Result<SqliteCodeStore> {
         }
         Err(e) => Err(Error::Io(e.to_string())),
     };
-    writable
+    match writable {
+        Ok(store) => Ok(store),
+        // Contention is not a reason to degrade a long-lived handle to read-only.
+        Err(e) if is_busy_error(&e) => Err(e),
+        Err(e) => match open_read_only(root, &db_path) {
+            Some(store) => {
+                tracing::warn!("index {} is not writable ({e}); opened read-only", db_path.display());
+                eprintln!("icode: index {} is not writable ({e}) — serving the existing graph read-only", db_path.display());
+                Ok(store)
+            }
+            None => Err(e),
+        },
+    }
+}
+
+/// A read-only handle on an existing, current index, or `None`.
+///
+/// A plain read-only open is tried first. It cannot read a WAL-mode db whose
+/// `-shm` is absent in a directory it may not create one in (a read-only file
+/// system after a clean shutdown) — then the file is opened `immutable`: nobody
+/// can be writing to it there, which is exactly the promise that flag asks for.
+fn open_read_only(root: &Path, db_path: &Path) -> Option<SqliteCodeStore> {
+    if let Ok(Some(store)) = SqliteCodeStore::open_existing_readonly(root, 5_000) {
+        if store.conn.lock().ok()?.query_row("SELECT COUNT(*) FROM files", [], |r| r.get::<_, i64>(0)).is_ok() {
+            return Some(store);
+        }
+    }
+    let mut uri = String::from("file:");
+    for ch in db_path.to_string_lossy().chars() {
+        match ch {
+            '%' => uri.push_str("%25"),
+            '?' => uri.push_str("%3f"),
+            '#' => uri.push_str("%23"),
+            c => uri.push(c),
+        }
+    }
+    uri.push_str("?immutable=1");
+    let conn = Connection::open_with_flags(
+        &uri,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .ok()?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).ok()?;
+    if version != super::SCHEMA_VERSION {
+        return None;
+    }
+    Some(SqliteCodeStore {
+        conn: std::sync::Arc::new(std::sync::Mutex::new(conn)),
+        cache_conn: None,
+        graph_epoch: std::sync::atomic::AtomicU64::new(0),
+        adjacency_cache: std::sync::Mutex::new(None),
+        read_only: true,
+        #[cfg(test)]
+        rebuild_count: std::sync::atomic::AtomicU64::new(0),
+    })
 }
 
 fn open_locked(dir: &Path, db_path: &Path, locked: bool) -> Result<SqliteCodeStore> {
@@ -213,6 +268,13 @@ fn open_locked(dir: &Path, db_path: &Path, locked: bool) -> Result<SqliteCodeSto
     }
     let conn = Connection::open(db_path).map_err(store_err)?;
     SqliteCodeStore::from_conn(conn)
+}
+
+impl SqliteCodeStore {
+    /// Opened read-only because the index could not be written.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
 }
 
 #[cfg(test)]
@@ -301,6 +363,49 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         holder.execute_batch("COMMIT").unwrap();
         t.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn an_open_of_a_current_schema_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(SqliteCodeStore::open(dir.path()).unwrap());
+        let db = dir.path().join(".icode/index.db");
+        // Fold everything into the main file so a write would show as a WAL frame.
+        let c = Connection::open(&db).unwrap();
+        c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+        let before: i64 = c.query_row("PRAGMA data_version", [], |r| r.get(0)).unwrap();
+        let s = SqliteCodeStore::open(dir.path()).unwrap();
+        let after: i64 = c.query_row("PRAGMA data_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(before, after, "opening a current index committed a write");
+        drop(s);
+    }
+
+    /// Defect: an index on a read-only location could not be opened at all.
+    #[test]
+    fn an_unwritable_index_opens_read_only() {
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root ignores permissions
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let s = SqliteCodeStore::open(dir.path()).unwrap();
+            s.conn.lock().unwrap().execute("INSERT INTO meta (key, value) VALUES ('k', 'v')", []).unwrap();
+        }
+        let icode = dir.path().join(".icode");
+        // Close-time checkpoint leaves only index.db (+ maybe lock); make it all read-only.
+        for e in std::fs::read_dir(&icode).unwrap().flatten() {
+            std::fs::set_permissions(e.path(), std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        std::fs::set_permissions(&icode, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let res = SqliteCodeStore::open(dir.path());
+        std::fs::set_permissions(&icode, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let s = res.expect("read-only fallback");
+        assert!(s.is_read_only());
+        let c = s.conn.lock().unwrap();
+        let v: String = c.query_row("SELECT value FROM meta WHERE key = 'k'", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, "v", "the existing graph is readable");
+        assert!(c.execute("INSERT INTO meta (key, value) VALUES ('k2', 'v')", []).is_err());
     }
 
     #[test]

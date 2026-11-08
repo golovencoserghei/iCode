@@ -263,7 +263,9 @@ impl SqliteMemoryStore {
         }
 
         conn.execute_batch(schema::SCHEMA).map_err(store_err)?;
-        conn.pragma_update(None, "user_version", schema::SCHEMA_VERSION).map_err(store_err)?;
+        if version != schema::SCHEMA_VERSION {
+            conn.pragma_update(None, "user_version", schema::SCHEMA_VERSION).map_err(store_err)?;
+        }
 
         // The `vec_memory` column width is FIXED at `schema::VEC_DIM` (vec0 has no
         // dim-templating). An embedder of a different dim would have every vector

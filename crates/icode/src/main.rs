@@ -1381,7 +1381,10 @@ fn run_serve(path: Option<PathBuf>) -> anyhow::Result<()> {
         } else {
             sync_handle
         };
-        match unindexable_root(&root) {
+        let unwritable = store.is_read_only().then_some(
+            "its index is not writable (read-only file system or no permission) — serving the existing graph",
+        );
+        match unindexable_root(&root).or(unwritable) {
             Some(reason) => {
                 eprintln!(
                     "icode serve: NOT indexing {} ({reason}). Memory tools work as usual; \
