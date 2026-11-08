@@ -327,6 +327,13 @@ pub fn index_path(root: &Path, store: &SqliteCodeStore) -> Result<IndexStats> {
         store.checkpoint_truncate();
     }
 
+    // Only a pass that got here walked the whole tree and resolved its edges. A
+    // first pass killed midway leaves files but no stamp, and `serve` then treats
+    // the graph as a fragment (waits, labels answers, re-runs the pass) instead
+    // of trusting it as a finished index.
+    if !store.index_complete() {
+        store.mark_index_complete()?;
+    }
     Ok(stats)
 }
 

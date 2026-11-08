@@ -26,7 +26,7 @@ use regex::Regex;
 use rusqlite::Connection;
 
 pub(crate) use open::enable_wal;
-pub use open::is_busy_error;
+pub use open::{is_busy_error, INDEX_COMPLETE_KEY};
 pub use vector::Vec0Index;
 
 /// Schema generation. Bumped whenever the on-disk layout changes incompatibly;

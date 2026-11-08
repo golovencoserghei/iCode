@@ -250,3 +250,27 @@ fn parallel_index_is_deterministic() {
     assert_eq!(snaps[0].0 .0, 8, "8 files indexed");
     assert!(snaps[0].0 .1 >= 24, "at least 24 functions (f/helper/go per module)");
 }
+
+/// A pass that ran to the end stamps the store; one that never did leaves no
+/// stamp even though rows exist — `serve` must not mistake that fragment for a
+/// finished graph.
+#[test]
+fn only_a_finished_pass_stamps_the_index_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/a.rs"), "pub fn a() { b(); }\n").unwrap();
+    fs::write(root.join("src/b.rs"), "pub fn b() {}\n").unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let store = SqliteCodeStore::open(&root).unwrap();
+
+    // A first pass that was killed after writing one file: rows, no stamp.
+    icode_engine::index_one_file(&root.join("src/a.rs"), &store, &root).unwrap();
+    assert!(store.stats().unwrap().files > 0);
+    assert!(!store.index_complete(), "a partial first pass must not read as complete");
+
+    index_path(&root, &store).unwrap();
+    assert!(store.index_complete());
+    drop(store);
+    assert!(SqliteCodeStore::open(&root).unwrap().index_complete(), "the stamp is persisted");
+}

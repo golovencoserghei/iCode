@@ -25,6 +25,11 @@ use rusqlite::Connection;
 
 use super::{store_err, SqliteCodeStore};
 
+/// `meta` key stamped by a COMPLETE [`crate::index_path`] pass. Its absence on a
+/// store that already has files means the first pass was cut short (killed,
+/// crashed): the graph is a fragment, not a re-syncable snapshot.
+pub const INDEX_COMPLETE_KEY: &str = "index_complete";
+
 /// How long an open waits for another process's open (or rebuild) to finish
 /// before going ahead without the lock. A holder only keeps it for the schema
 /// check + build, so this is a stuck process, not a slow one.
@@ -275,6 +280,31 @@ impl SqliteCodeStore {
     pub fn is_read_only(&self) -> bool {
         self.read_only
     }
+
+    /// Whether a full [`crate::index_path`] pass ever completed on this db.
+    pub fn index_complete(&self) -> bool {
+        let Ok(conn) = self.conn.lock() else { return false };
+        conn.query_row("SELECT 1 FROM meta WHERE key = ?1", [INDEX_COMPLETE_KEY], |_| Ok(()))
+            .is_ok()
+    }
+
+    /// Stamp [`INDEX_COMPLETE_KEY`] (end of a successful full pass).
+    pub fn mark_index_complete(&self) -> Result<()> {
+        let conn = self.conn.lock().map_err(store_err)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            rusqlite::params![
+                INDEX_COMPLETE_KEY,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+                    .to_string()
+            ],
+        )
+        .map_err(store_err)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -406,6 +436,14 @@ mod tests {
         let v: String = c.query_row("SELECT value FROM meta WHERE key = 'k'", [], |r| r.get(0)).unwrap();
         assert_eq!(v, "v", "the existing graph is readable");
         assert!(c.execute("INSERT INTO meta (key, value) VALUES ('k2', 'v')", []).is_err());
+    }
+
+    #[test]
+    fn the_completion_stamp_is_absent_until_marked() {
+        let s = SqliteCodeStore::open_in_memory().unwrap();
+        assert!(!s.index_complete());
+        s.mark_index_complete().unwrap();
+        assert!(s.index_complete());
     }
 
     #[test]

@@ -1374,7 +1374,18 @@ fn run_serve(path: Option<PathBuf>) -> anyhow::Result<()> {
         // every session pay that to re-confirm what it already had is how the
         // handshake got into trouble in the first place. The watcher, plus the next
         // startup pass, is what keeps a re-syncing graph honest.
-        let already_indexed = store.stats().map(|s| s.files > 0).unwrap_or(false);
+        //
+        // "Populated" means a pass COMPLETED, not merely that rows exist: a first
+        // pass killed midway (a client that gave up, a crash) leaves thousands of
+        // files and no edges past that point, and counting rows took that fragment
+        // for a finished graph forever. `index_path` stamps the store when it gets
+        // to the end; without the stamp this session runs the pass and tools wait
+        // on it and label what they answer before it lands.
+        let has_files = store.stats().map(|s| s.files > 0).unwrap_or(false);
+        let already_indexed = has_files && store.index_complete();
+        if has_files && !already_indexed {
+            eprintln!("icode serve: the index was never completed (an earlier first pass was cut short) — re-running it");
+        }
         let (signal, sync_handle) = icode_serve::mcp::sync_channel();
         let sync_handle = if already_indexed {
             icode_serve::mcp::SyncHandle::ready()
