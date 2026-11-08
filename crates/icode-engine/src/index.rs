@@ -474,8 +474,9 @@ pub fn reconcile_by_stat(root: &Path, store: &SqliteCodeStore, under: &Path) -> 
             continue;
         }
         // The whole-graph `resolve_call_edges(None)` below re-grades every edge, so
-        // the per-file cross-file re-grade would only repeat it.
-        match index_one_file_scoped(path, store, root) {
+        // neither the per-file re-grade of this file's own edges nor the cross-file
+        // one would add anything — and per file they made the pass quadratic.
+        match index_one_file_unresolved(path, store, root) {
             Ok(s) if s.files_deleted > 0 => {
                 any_change = true; // grew past the size cap and left the index
                 stats.files_deleted += s.files_deleted;
@@ -727,6 +728,20 @@ pub fn delete_one_file_noting(store: &SqliteCodeStore, key: &str, touched: &mut 
 
 /// Re-index one file and re-grade only ITS outgoing edges (no cross-file pass).
 fn index_one_file_scoped(path: &Path, store: &SqliteCodeStore, root: &Path) -> Result<IndexStats> {
+    let stats = index_one_file_unresolved(path, store, root)?;
+    if stats.files_indexed > 0 {
+        // Re-grade this file's outgoing edges against the (already-complete)
+        // functions table. Scoped to the one path for speed — the rest of the
+        // project is already resolved; edges INTO this file's definitions are the
+        // caller's cross-file re-grade (see `index_one_file_noting`).
+        store.resolve_call_edges(Some(&path.to_string_lossy()))?;
+    }
+    Ok(stats)
+}
+
+/// Re-index one file WITHOUT re-grading any edge — for a caller that runs the
+/// whole-graph `resolve_call_edges(None)` once at the end (`reconcile_by_stat`).
+fn index_one_file_unresolved(path: &Path, store: &SqliteCodeStore, root: &Path) -> Result<IndexStats> {
     let counts = index_file(path, store, root)?;
     // Dropped for size: its rows are gone — a DELETION, so the caller's
     // whole-graph follow-up (cross-file re-grade, ranks) must run.
@@ -740,11 +755,6 @@ fn index_one_file_scoped(path: &Path, store: &SqliteCodeStore, root: &Path) -> R
     if counts.is_empty() {
         return Ok(IndexStats { files_skipped: 1, ..Default::default() });
     }
-    // Re-grade this file's outgoing edges against the (already-complete) functions
-    // table. Scoped to the one path for speed — the rest of the project is already
-    // resolved; only edges whose target def CHANGED in this file could drift, which
-    // a subsequent touch of that file heals.
-    store.resolve_call_edges(Some(&path.to_string_lossy()))?;
     Ok(IndexStats {
         files_indexed: 1,
         functions: counts.functions,
