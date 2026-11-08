@@ -172,6 +172,8 @@ pub fn run_daemon(root: &Path, store: SqliteCodeStore) -> Result<()> {
         .checked_sub(MIN_RESCAN_GAP)
         .unwrap_or_else(Instant::now);
     let mut next_identity_check = Instant::now() + IDENTITY_CHECK_EVERY;
+    let mut next_log_check = Instant::now() + LOG_CHECK_EVERY;
+    let log_path = root.join(".icode").join("daemon.log");
     // Work a locked db refused, waiting for its turn (see [`Retry`]).
     let mut retry = Retry::default();
     while running.load(Ordering::Relaxed) {
@@ -198,6 +200,12 @@ pub fn run_daemon(root: &Path, store: SqliteCodeStore) -> Result<()> {
                 rescan_pending = true; // the db was locked: try again after the gap
             }
             last_activity = SystemTime::now();
+        }
+        if Instant::now() >= next_log_check {
+            next_log_check = Instant::now() + LOG_CHECK_EVERY;
+            if rotate_log_fds(&log_path, DAEMON_LOG_MAX_BYTES, &[1, 2]) {
+                log("daemon: log rotated (size limit)");
+            }
         }
         // Work the db refused earlier (locked by a long VACUUM, an `icode index`)
         // is retried once its backoff is up.
@@ -247,6 +255,53 @@ pub fn run_daemon(root: &Path, store: SqliteCodeStore) -> Result<()> {
 
     log("daemon: stopping (lock released)");
     Ok(())
+}
+
+/// Size past which a running daemon rotates its own `daemon.log`.
+pub const DAEMON_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+const LOG_CHECK_EVERY: Duration = Duration::from_secs(60);
+
+/// Rotate `log_path` to `<log_path>.1` once it exceeds `max` bytes, and point the
+/// descriptors `fds` at a fresh file — but only those that ARE that log (same
+/// inode), so a daemon run in a terminal leaves its stderr alone. Returns whether
+/// it rotated.
+///
+/// `serve` rotates the log when it spawns a daemon, but a daemon that lives for
+/// days kept appending to the same file without bound (it holds the fd; a rename
+/// alone would not stop it).
+pub fn rotate_log_fds(log_path: &Path, max: u64, fds: &[libc::c_int]) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::AsRawFd;
+    let Ok(meta) = std::fs::metadata(log_path) else { return false };
+    if meta.len() <= max {
+        return false;
+    }
+    let ours: Vec<libc::c_int> = fds
+        .iter()
+        .copied()
+        .filter(|fd| {
+            // SAFETY: fstat into a zeroed struct on a caller-supplied descriptor.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let ok = unsafe { libc::fstat(*fd, &mut st) } == 0;
+            ok && st.st_dev as u64 == meta.dev() && st.st_ino as u64 == meta.ino()
+        })
+        .collect();
+    if ours.is_empty() {
+        return false;
+    }
+    let mut rotated = log_path.as_os_str().to_owned();
+    rotated.push(".1");
+    if std::fs::rename(log_path, PathBuf::from(rotated)).is_err() {
+        return false;
+    }
+    let Ok(fresh) = std::fs::OpenOptions::new().create(true).append(true).open(log_path) else {
+        return false;
+    };
+    for fd in ours {
+        // SAFETY: dup2 onto a descriptor we verified is the old log.
+        unsafe { libc::dup2(fresh.as_raw_fd(), fd) };
+    }
+    true
 }
 
 /// How often the daemon checks that its db and lock file are still the ones on disk.

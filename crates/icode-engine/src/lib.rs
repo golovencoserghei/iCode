@@ -27,8 +27,8 @@ pub mod verify;
 
 pub use chunk::{chunks_for_file, rel_display_path, CHUNK_BUDGET_BYTES};
 pub use daemon::{
-    classify_watch_result, idle_timeout, is_content_event, parse_lock_file, process_batch, run_daemon, should_exit_idle, DaemonLock, Retry, WatchMsg,
-    DAEMON_VERSION, HEARTBEAT_EVERY,
+    classify_watch_result, idle_timeout, is_content_event, parse_lock_file, process_batch, rotate_log_fds, run_daemon, should_exit_idle, DaemonLock, Retry, WatchMsg,
+    DAEMON_LOG_MAX_BYTES, DAEMON_VERSION, HEARTBEAT_EVERY,
     SERVE_HEARTBEAT,
 };
 pub use doctor::{diagnose, DiagnosticReport};
@@ -36,7 +36,7 @@ pub use embed::{embed_pending, embed_pending_capped, EmbedStats};
 pub use index::{
     delete_one_file_noting, error_fingerprint, index_one_file, index_one_file_noting, index_path, is_excluded_below,
     is_in_excluded_dir, is_in_linked_worktree, is_linked_worktree_below,
-    is_supported_source, reconcile_by_stat, should_vacuum, walk_source_files,
+    is_supported_source, reconcile_by_stat, should_vacuum, walk_source_files, walk_source_files_reporting,
     IndexStats,
 };
 pub use memory::{

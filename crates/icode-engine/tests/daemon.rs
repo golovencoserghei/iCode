@@ -544,3 +544,26 @@ fn a_locked_db_queues_the_change_instead_of_recording_a_parse_error() {
     assert!(store.get_function("replaced_marker", None, false).unwrap().is_some(), "the change landed");
     assert!(store.get_function("original_marker", None, false).unwrap().is_none());
 }
+
+/// A long-lived daemon rotates its own log by size (it holds the fd, so the
+/// rotate-at-spawn in `serve` never reached it), and only a descriptor that IS
+/// that log is redirected.
+#[test]
+fn a_running_daemon_rotates_its_own_log() {
+    use std::io::Write;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("daemon.log");
+    let f = fs::OpenOptions::new().create(true).append(true).open(&log).unwrap();
+    let fd = unsafe { libc::dup(f.as_raw_fd()) };
+    let other = fs::File::create(dir.path().join("other")).unwrap();
+    fs::write(&log, vec![b'x'; 2048]).unwrap();
+
+    assert!(!icode_engine::rotate_log_fds(&log, 4096, &[fd]), "small log is kept");
+    assert!(icode_engine::rotate_log_fds(&log, 1024, &[fd, other.as_raw_fd()]));
+    assert!(dir.path().join("daemon.log.1").exists());
+    let mut w = unsafe { fs::File::from_raw_fd(fd) };
+    w.write_all(b"after\n").unwrap();
+    assert_eq!(fs::read_to_string(&log).unwrap(), "after\n", "writes land in the fresh file");
+    assert_eq!(fs::metadata(dir.path().join("other")).unwrap().len(), 0);
+}

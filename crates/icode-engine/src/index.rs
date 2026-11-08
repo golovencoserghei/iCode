@@ -149,7 +149,16 @@ const EXCLUDED_DIRS: &[&str] = &[
 /// caller comparing against the `files` table must compare on the same string form
 /// the indexer stored (the indexer stores `path.to_string_lossy()` of this path).
 pub fn walk_source_files(root: &Path) -> Vec<std::path::PathBuf> {
-    WalkDir::new(root)
+    walk_source_files_reporting(root).0
+}
+
+/// [`walk_source_files`] plus the paths the walk could NOT read (a directory it
+/// may not list, an entry that vanished mid-walk during a `git checkout`). Those
+/// errors used to be dropped, so every indexed file below such a directory looked
+/// deleted and was purged from the graph; callers now spare paths under them.
+pub fn walk_source_files_reporting(root: &Path) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+    let mut failed: Vec<std::path::PathBuf> = Vec::new();
+    let files = WalkDir::new(root)
         .into_iter()
         .filter_entry(|e| {
             // The walk root itself is never excluded, whatever it is named: only
@@ -158,11 +167,25 @@ pub fn walk_source_files(root: &Path) -> Vec<std::path::PathBuf> {
             !(e.depth() > 0 && is_excluded_dir(e.path()))
                 && !(e.depth() > 0 && e.file_type().is_dir() && is_linked_worktree_below(root, e.path()))
         })
-        .filter_map(|e| e.ok())
+        .filter_map(|e| match e {
+            Ok(e) => Some(e),
+            Err(err) => {
+                tracing::warn!("index: walk error ({err}) — files below it are kept as they are");
+                failed.push(err.path().unwrap_or(root).to_path_buf());
+                None
+            }
+        })
         .filter(|e| e.file_type().is_file())
         .map(|e| e.into_path())
         .filter(|p| language_for(p).is_some())
-        .collect()
+        .collect();
+    (files, failed)
+}
+
+/// Whether `key` (an indexed path) lies at or below a path the walk failed to read.
+fn under_unreadable(key: &str, failed: &[std::path::PathBuf]) -> bool {
+    let p = Path::new(key);
+    failed.iter().any(|f| p.starts_with(f))
 }
 
 /// Walk `root` recursively and bring the index into lock-step with disk — an
@@ -188,7 +211,7 @@ pub fn index_path(root: &Path, store: &SqliteCodeStore) -> Result<IndexStats> {
 
     // Deterministic order: writes below land in sorted-path order regardless of the
     // parallel parse, so function/chunk rowids come out reproducible.
-    let mut files = walk_source_files(root);
+    let (mut files, unreadable) = walk_source_files_reporting(root);
     files.sort();
 
     // Prior index snapshot: path → (content_hash, mtime, size), in one query.
@@ -267,8 +290,9 @@ pub fn index_path(root: &Path, store: &SqliteCodeStore) -> Result<IndexStats> {
     }
 
     // Deletion sweep: indexed files gone from disk, plus now-oversize ones.
+    // A path below a directory the walk could not read is not known to be gone.
     for path in prior.keys() {
-        if !on_disk.contains(path) {
+        if !on_disk.contains(path) && !under_unreadable(path, &unreadable) {
             store.delete_file(path)?;
             any_change = true;
             stats.files_deleted += 1;
@@ -369,13 +393,11 @@ pub fn reconcile_by_stat(root: &Path, store: &SqliteCodeStore, under: &Path) -> 
             .collect()
     };
 
-    let on_disk: Vec<std::path::PathBuf> = if under.is_dir() {
-        walk_source_files(under)
-            .into_iter()
-            .filter(|p| whole_tree || !is_in_linked_worktree(root, p))
-            .collect()
+    let (on_disk, unreadable): (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) = if under.is_dir() {
+        let (files, failed) = walk_source_files_reporting(under);
+        (files.into_iter().filter(|p| whole_tree || !is_in_linked_worktree(root, p)).collect(), failed)
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
 
     let mut any_change = false;
@@ -412,7 +434,7 @@ pub fn reconcile_by_stat(root: &Path, store: &SqliteCodeStore, under: &Path) -> 
         }
     }
     for path in prior.keys() {
-        if !seen.contains(path) {
+        if !seen.contains(path) && !under_unreadable(path, &unreadable) {
             store.delete_file(path)?;
             any_change = true;
             stats.files_deleted += 1;

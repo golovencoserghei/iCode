@@ -1863,8 +1863,9 @@ fn run_daemon_start(path: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Size past which `daemon.log` is rotated when a new daemon is spawned.
-const DAEMON_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+/// Size past which `daemon.log` is rotated when a new daemon is spawned (the
+/// running daemon applies the same limit to itself).
+const DAEMON_LOG_MAX_BYTES: u64 = icode_engine::DAEMON_LOG_MAX_BYTES;
 
 /// If `path` is larger than `max` bytes, move it to `<path>.1` (replacing an older
 /// `.1`) so the next writer starts a fresh file. The daemon log used to be opened
