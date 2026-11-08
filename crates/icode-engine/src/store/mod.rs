@@ -186,25 +186,13 @@ impl SqliteCodeStore {
     ///
     /// If an existing db carries an incompatible `user_version` (an older iCode
     /// schema, or a stale `.icode` left by a different tool that reused the path),
-    /// it is deleted and rebuilt rather than crashing on a schema mismatch — the
-    /// per-project index is regenerable from source.
+    /// it is replaced by a freshly built one rather than crashing on a schema
+    /// mismatch — the per-project index is regenerable from source. The check and
+    /// the rebuild run under `.icode/index.lock`; see the `open` submodule.
     pub fn open(root: &Path) -> Result<Self> {
         // Register vec0 BEFORE opening any connection that will see `vec_code`.
         register_sqlite_vec();
-
-        let dir = root.join(".icode");
-        std::fs::create_dir_all(&dir).map_err(|e| Error::Io(e.to_string()))?;
-        let db_path = dir.join("index.db");
-
-        if db_path.exists() && !Self::db_is_current(&db_path)? {
-            // Discard the incompatible db and its WAL/SHM sidecars.
-            let _ = std::fs::remove_file(&db_path);
-            let _ = std::fs::remove_file(dir.join("index.db-wal"));
-            let _ = std::fs::remove_file(dir.join("index.db-shm"));
-        }
-
-        let conn = Connection::open(&db_path).map_err(store_err)?;
-        Self::from_conn(conn)
+        open::open_project_store(root)
     }
 
     /// Open an EXISTING index read-only: no `.icode` dir creation, no deletion of

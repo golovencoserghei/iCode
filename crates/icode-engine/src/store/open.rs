@@ -2,16 +2,33 @@
 //!
 //! Every `icode` process that touches a project (`serve` per editor window, the
 //! watcher daemon, hooks, a manual `icode index`) opens the same
-//! `<root>/.icode/index.db`, and the central memory db is shared by all of them.
-//! The WAL switch used to run before `busy_timeout` was set, so a parallel first
-//! open failed "database is locked" without waiting.
+//! `<root>/.icode/index.db`. Opening used to be a sequence of unguarded steps —
+//! "is the schema current? if not, delete the files; open; switch to WAL; apply
+//! the DDL; stamp the version" — and two of those steps raced:
+//!
+//!   * the schema rebuild deleted `index.db` while another process was in the
+//!     middle of creating the new one: that process went on writing into an
+//!     unlinked inode, reported success, and the db left on disk had no tables;
+//!   * the WAL switch ran before `busy_timeout` was set, so a parallel first open
+//!     failed "database is locked" without waiting.
+//!
+//! Now the whole check-and-build runs under an exclusive `flock` on
+//! `.icode/index.lock`, a replacement db is built under a temporary name and
+//! moved into place with an atomic `rename` (so the path always names either the
+//! old db or a complete new one), and the busy timeout is set first.
 
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use icode_core::error::{Error, Result};
 use rusqlite::Connection;
 
-use super::store_err;
+use super::{store_err, SqliteCodeStore};
+
+/// How long an open waits for another process's open (or rebuild) to finish
+/// before going ahead without the lock. A holder only keeps it for the schema
+/// check + build, so this is a stuck process, not a slow one.
+const OPEN_LOCK_WAIT: Duration = Duration::from_secs(60);
 
 /// Whether `e` is SQLite's "someone else holds the lock" (`SQLITE_BUSY` /
 /// `SQLITE_LOCKED`) rather than a real failure. Such an error says nothing about
@@ -63,9 +80,211 @@ pub(crate) fn enable_wal(conn: &Connection, wait: Duration) -> Result<()> {
     }
 }
 
+/// Exclusive advisory lock on `.icode/index.lock`, held while one process checks
+/// the schema and (re)builds the db. Released on drop, and by the kernel if the
+/// process dies.
+struct OpenLock {
+    fd: libc::c_int,
+}
+
+impl OpenLock {
+    /// `None` when the lock file cannot be opened (a read-only file system or a
+    /// directory we may not write) — the caller then cannot rebuild anything
+    /// either, and proceeds unlocked toward the read-only fallback.
+    fn acquire(path: &Path, wait: Duration) -> Option<Self> {
+        let c_path = std::ffi::CString::new(path.as_os_str().to_string_lossy().as_bytes()).ok()?;
+        // SAFETY: valid NUL-terminated path; the fd is owned by the returned guard.
+        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC, 0o644) };
+        if fd < 0 {
+            return None;
+        }
+        let deadline = Instant::now() + wait;
+        loop {
+            // SAFETY: `fd` is the descriptor opened above.
+            if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Some(Self { fd });
+            }
+            if Instant::now() >= deadline {
+                tracing::warn!("index open: {} still locked after {:?}; going on without it", path.display(), wait);
+                // SAFETY: closing our own descriptor.
+                unsafe { libc::close(fd) };
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for OpenLock {
+    fn drop(&mut self) {
+        // Never unlink the lock file: a waiter may already have it open, and a
+        // fresh inode would no longer conflict with it.
+        // SAFETY: `self.fd` is ours.
+        unsafe {
+            libc::flock(self.fd, libc::LOCK_UN);
+            libc::close(self.fd);
+        }
+    }
+}
+
+fn sidecar(db: &Path, suffix: &str) -> PathBuf {
+    let mut s = db.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+fn remove_db_files(db: &Path) {
+    let _ = std::fs::remove_file(db);
+    let _ = std::fs::remove_file(sidecar(db, "-wal"));
+    let _ = std::fs::remove_file(sidecar(db, "-shm"));
+}
+
+/// Build a fresh, complete db (schema applied, version stamped, WAL folded back)
+/// under a temporary name and move it over `db_path` in one `rename`.
+///
+/// The path never names a half-built db, and no process ever deletes a file
+/// another process is still building — the race that left `no such table:
+/// files` behind. A process still holding the OLD db keeps its inode (now
+/// unlinked) until it reopens; the daemon notices that and exits.
+fn rebuild_fresh(dir: &Path, db_path: &Path) -> Result<()> {
+    let tmp = dir.join(format!("index.db.rebuild-{}", std::process::id()));
+    remove_db_files(&tmp);
+    let built = (|| -> Result<()> {
+        let conn = Connection::open(&tmp).map_err(store_err)?;
+        drop(SqliteCodeStore::from_conn(conn)?);
+        // The last connection closed: SQLite checkpointed and removed the WAL. A
+        // leftover `-wal` would be replayed onto whatever file next owns the name.
+        let wal = sidecar(&tmp, "-wal");
+        if wal.exists() {
+            let conn = Connection::open(&tmp).map_err(store_err)?;
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).map_err(store_err)?;
+            drop(conn);
+        }
+        Ok(())
+    })();
+    if let Err(e) = built {
+        remove_db_files(&tmp);
+        return Err(e);
+    }
+    // The sidecars at the target name belong to the generation being replaced.
+    // Left in place, SQLite would read the old WAL as if it described the new
+    // file. Their owners (if any are still alive) hold their own descriptors.
+    let _ = std::fs::remove_file(sidecar(db_path, "-wal"));
+    let _ = std::fs::remove_file(sidecar(db_path, "-shm"));
+    std::fs::rename(&tmp, db_path).map_err(|e| Error::Io(format!("install rebuilt index: {e}")))?;
+    let _ = std::fs::remove_file(sidecar(&tmp, "-shm"));
+    Ok(())
+}
+
+/// Leftover temporaries of rebuilds that died midway. Only called under the open
+/// lock, when no rebuild can be in progress.
+fn sweep_stale_rebuilds(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        if e.file_name().to_string_lossy().starts_with("index.db.rebuild-") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// [`SqliteCodeStore::open`]: lock, rebuild if the schema is absent or stale, open.
+pub(crate) fn open_project_store(root: &Path) -> Result<SqliteCodeStore> {
+    let dir = root.join(".icode");
+    let db_path = dir.join("index.db");
+    let writable = match std::fs::create_dir_all(&dir) {
+        Ok(()) => {
+            let lock = OpenLock::acquire(&dir.join("index.lock"), OPEN_LOCK_WAIT);
+            let res = open_locked(&dir, &db_path, lock.is_some());
+            drop(lock);
+            res
+        }
+        Err(e) => Err(Error::Io(e.to_string())),
+    };
+    writable
+}
+
+fn open_locked(dir: &Path, db_path: &Path, locked: bool) -> Result<SqliteCodeStore> {
+    if locked {
+        sweep_stale_rebuilds(dir);
+    }
+    let current = db_path.exists() && SqliteCodeStore::db_is_current(db_path)?;
+    if !current {
+        rebuild_fresh(dir, db_path)?;
+    }
+    let conn = Connection::open(db_path).map_err(store_err)?;
+    SqliteCodeStore::from_conn(conn)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_old_schema(db: &Path) {
+        let c = Connection::open(db).unwrap();
+        c.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE junk(x); PRAGMA user_version=3;").unwrap();
+    }
+
+    fn files_table_ok(root: &Path) -> bool {
+        let c = Connection::open(root.join(".icode/index.db")).unwrap();
+        let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        v == super::super::SCHEMA_VERSION && c.query_row("SELECT COUNT(*) FROM files", [], |r| r.get::<_, i64>(0)).is_ok()
+    }
+
+    /// Defect: N processes opening an index of an old schema at once all
+    /// "succeeded" while the db left on disk had no tables (one deleted the file
+    /// another was building). Threads open separate connections, which is the
+    /// same contention as separate processes for SQLite and flock.
+    #[test]
+    fn parallel_opens_of_an_old_schema_always_leave_a_valid_db() {
+        for round in 0..10 {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().to_path_buf();
+            std::fs::create_dir_all(root.join(".icode")).unwrap();
+            write_old_schema(&root.join(".icode/index.db"));
+            let handles: Vec<_> = (0..8)
+                .map(|i| {
+                    let r = root.clone();
+                    std::thread::spawn(move || {
+                        let s = SqliteCodeStore::open(&r)?;
+                        // Each opener must be able to WRITE through its handle into
+                        // the file on disk, not into an unlinked one.
+                        let c = s.conn.lock().unwrap();
+                        c.execute("INSERT INTO meta (key, value) VALUES (?1, 'x')", [format!("opener{i}")])
+                            .map(|_| ())
+                            .map_err(store_err)
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap().unwrap_or_else(|e| panic!("round {round}: open failed: {e}"));
+            }
+            assert!(files_table_ok(&root), "round {round}: db on disk is not a valid index");
+            let c = Connection::open(root.join(".icode/index.db")).unwrap();
+            let n: i64 = c
+                .query_row("SELECT COUNT(*) FROM meta WHERE key LIKE 'opener%'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 8, "round {round}: a write went to an unlinked inode");
+        }
+    }
+
+    /// Defect: the first open of a fresh project by several processes failed
+    /// "database is locked" because WAL was switched before the busy timeout.
+    #[test]
+    fn parallel_first_opens_never_fail_busy() {
+        for _ in 0..10 {
+            let dir = tempfile::tempdir().unwrap();
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let r = dir.path().to_path_buf();
+                    std::thread::spawn(move || SqliteCodeStore::open(&r).map(|_| ()))
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap().unwrap();
+            }
+            assert!(files_table_ok(dir.path()));
+        }
+    }
 
     #[test]
     fn enable_wal_waits_out_a_writer() {
