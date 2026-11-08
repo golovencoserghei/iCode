@@ -1085,8 +1085,8 @@ const GC_LIST_MAX: usize = 500;
 ///   (`root_in_tmp_scratch`). Reported only — gc NEVER signals a process; the
 ///   host shows the pids. Linux only (read from `/proc`); elsewhere the list is
 ///   empty.
-/// * `drafts`: Stop-hook drafts (`sid:*` tag, importance ≤ 1, not a
-///   todo/bug/decision) untouched for more than 14 days.
+/// * `drafts`: Stop-hook drafts (`auto-session` AND `sid:*` tags, importance ≤ 1,
+///   not a todo/bug/decision) untouched for more than 14 days.
 ///
 /// Dry run by default; `apply` archives the drafts (resolve, reversible) and
 /// does nothing else.
@@ -1111,14 +1111,11 @@ fn op_gc(args: &Map<String, Value>) -> HostResult {
             .collect(),
         None => Vec::new(),
     };
+    let mut archived = 0;
     if apply && !drafts.is_empty() {
         let base = open_write()?;
-        let store = audited(&base);
-        for d in &drafts {
-            store
-                .resolve(&d.id, &format!("gc: Stop-hook draft idle > {GC_DRAFT_DAYS} days — archived, not deleted"))
-                .map_err(write_error)?;
-        }
+        let ids: Vec<MemoryId> = drafts.iter().map(|d| d.id.clone()).collect();
+        archived = archive_stale_drafts(&base, &audited(&base), &ids)?;
     }
     // A long-neglected base holds thousands of drafts: the list is capped so the
     // reply stays small (the host reads at most 256 KB); `draftsTotal` is exact
@@ -1129,7 +1126,29 @@ fn op_gc(args: &Map<String, Value>) -> HostResult {
         .take(GC_LIST_MAX)
         .map(|d| json!({ "id": d.id.as_str(), "project": d.project, "ageDays": idle_days(d, now) }))
         .collect();
-    Ok(json!({ "daemons": daemons, "drafts": drafts, "draftsTotal": total, "applied": apply }))
+    Ok(json!({ "daemons": daemons, "drafts": drafts, "draftsTotal": total, "applied": apply, "archived": archived }))
+}
+
+/// Archive the drafts `ids` that are STILL stale when read again through the
+/// write connection: the list was built from a read-only snapshot, and a Stop
+/// hook may have refreshed a draft (or someone promoted it) in between — that
+/// one is no longer garbage and is left alone. Returns how many were archived.
+fn archive_stale_drafts(base: &SqliteMemoryStore, store: &WalStore, ids: &[MemoryId]) -> Result<usize, HostError> {
+    let now = Utc::now();
+    let mut archived = 0;
+    for id in ids {
+        let Some(rec) = base.get(id).map_err(db_error)? else {
+            continue;
+        };
+        if !is_stale_draft(&rec, now) {
+            continue;
+        }
+        store
+            .resolve(id, &format!("gc: Stop-hook draft idle > {GC_DRAFT_DAYS} days — archived, not deleted"))
+            .map_err(write_error)?;
+        archived += 1;
+    }
+    Ok(archived)
 }
 
 /// Days since the record last changed (`updated_at`, else `created_at`): a draft
@@ -1141,10 +1160,15 @@ fn idle_days(rec: &MemoryRecord, now: DateTime<Utc>) -> i64 {
         .unwrap_or(0)
 }
 
+/// A Stop-hook draft nobody touched for [`GC_DRAFT_DAYS`]: BOTH markers the Stop
+/// hook writes (`auto-session` and `sid:*`) — a `sid:` tag alone is something a
+/// person or another tool may put on a curated note — importance ≤ 1, active,
+/// not a todo/bug/decision.
 fn is_stale_draft(rec: &MemoryRecord, now: DateTime<Utc>) -> bool {
     rec.status == MemoryStatus::Active
         && rec.importance <= 1.0
         && rec.tags.iter().any(|t| t.starts_with("sid:"))
+        && rec.tags.iter().any(|t| t == icode_engine::memory::stop_hook::AUTO_TAG)
         && !matches!(rec.category, Category::Todo | Category::Bug | Category::Decision)
         && idle_days(rec, now) > GC_DRAFT_DAYS
 }
@@ -1289,6 +1313,63 @@ mod tests {
         assert_eq!(daemon_gc_reason(&tmp.join("gone"), tmp), Some("root_missing"));
         assert_eq!(daemon_gc_reason(&scratch, tmp), Some("root_in_tmp_scratch"));
         assert_eq!(daemon_gc_reason(&plain, tmp), None, "a /tmp project that is not scratch stays");
+    }
+
+    fn draft(tags: &[&str], updated: &str) -> MemoryRecord {
+        MemoryRecord {
+            id: MemoryId("mem_X__demo".into()),
+            project: "demo".into(),
+            content: "draft".into(),
+            category: Category::General,
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+            importance: 1.0,
+            status: MemoryStatus::Active,
+            resolved_at: None,
+            resolve_reason: None,
+            session_id: None,
+            access_count: 0,
+            created_at: "2026-01-01T00:00:00+00:00".into(),
+            last_accessed_at: "2026-01-01T00:00:00+00:00".into(),
+            updated_at: Some(updated.into()),
+        }
+    }
+
+    #[test]
+    fn a_stale_draft_needs_both_stop_hook_markers() {
+        let now = Utc::now();
+        let old = "2026-01-01T00:00:00+00:00";
+        assert!(is_stale_draft(&draft(&["auto-session", "sid:1234abcd"], old), now));
+        assert!(!is_stale_draft(&draft(&["sid:1234abcd"], old), now), "a sid tag alone is not a draft");
+        assert!(!is_stale_draft(&draft(&["auto-session"], old), now));
+        assert!(!is_stale_draft(&draft(&["auto-session", "sid:1234abcd"], &now.to_rfc3339()), now));
+    }
+
+    #[test]
+    fn gc_rechecks_each_draft_under_the_write_connection() {
+        let td = tempfile::tempdir().unwrap();
+        let db = td.path().join("icode.db");
+        let db_s = db.to_string_lossy().to_string();
+        drop(SqliteMemoryStore::open_readonly(&db_s).unwrap());
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        for (id, updated) in [("mem_STALE__demo", "2026-01-01T00:00:00+00:00"), ("mem_REFRESHED__demo", &Utc::now().to_rfc3339())] {
+            conn.execute(
+                "INSERT INTO memories (id, project, content, category, tags, importance, status, access_count, \
+                 created_at, last_accessed_at, updated_at, content_hash) VALUES (?1,'demo','d','general',\
+                 '[\"auto-session\",\"sid:1234abcd\"]',1,'active',0,'2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00',?2,'h')",
+                rusqlite::params![id, updated],
+            )
+            .unwrap();
+        }
+        // Both ids came from an (older) read snapshot; one was refreshed since.
+        let base = Arc::new(SqliteMemoryStore::open_write_no_embedder(&db_s, 1000).unwrap());
+        let wal = WalStore::new(base.clone(), td.path().join("wal.jsonl"));
+        let ids = [MemoryId("mem_STALE__demo".into()), MemoryId("mem_REFRESHED__demo".into())];
+        assert_eq!(archive_stale_drafts(&base, &wal, &ids).unwrap(), 1);
+        let status = |id: &str| -> String {
+            conn.query_row("SELECT status FROM memories WHERE id = ?1", [id], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(status("mem_STALE__demo"), "resolved");
+        assert_eq!(status("mem_REFRESHED__demo"), "active");
     }
 
     #[test]

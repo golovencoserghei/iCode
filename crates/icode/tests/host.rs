@@ -661,6 +661,8 @@ fn gc_reports_old_drafts_and_only_archives_them_on_apply() {
     seed(&db, Seed { id: "mem_NEW__demo", content: "fresh draft", category: "general", importance: 1.0, tags: &["auto-session", "sid:00000003"], created_at: &fresh, ..Default::default() });
     seed(&db, Seed { id: "mem_IMP__demo", content: "promoted draft", category: "general", importance: 2.0, tags: &["auto-session", "sid:00000004"], created_at: old, ..Default::default() });
     seed(&db, Seed { id: "mem_TODO__demo", content: "old todo with sid", category: "todo", importance: 1.0, tags: &["sid:00000005"], created_at: old, ..Default::default() });
+    // A curated note that merely carries a `sid:` tag is not a Stop-hook draft.
+    seed(&db, Seed { id: "mem_SID__demo", content: "old note with a sid", category: "general", importance: 1.0, tags: &["sid:00000006"], created_at: old, ..Default::default() });
 
     let data = ok_data(host(home.path(), "gc", json!({})));
     assert_eq!(data["applied"], false);
@@ -674,6 +676,7 @@ fn gc_reports_old_drafts_and_only_archives_them_on_apply() {
 
     let data = ok_data(host(home.path(), "gc", json!({"apply": true})));
     assert_eq!(data["applied"], true);
+    assert_eq!(data["archived"], 2);
     assert_eq!(count(&db, "SELECT COUNT(*) FROM memories WHERE status='resolved'"), 2);
     assert_eq!(count(&db, "SELECT COUNT(*) FROM memories WHERE id IN ('mem_OLD__demo','mem_OLD2__other')"), 2, "archived, not deleted");
     let data = ok_data(host(home.path(), "gc", json!({})));
