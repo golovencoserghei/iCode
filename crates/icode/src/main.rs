@@ -103,6 +103,24 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// Bind a working tree to a memory bucket. A tree only gets the memory of the
+    /// bucket it declares (its directory name or `.icode-project` marker) when it
+    /// is bound to it; the first tree that meets a bucket is bound automatically,
+    /// any other one gets its own `<name>@<hash>` bucket until you bind it here.
+    Bind {
+        /// The bucket (see `memory(op="projects")`).
+        project: String,
+        /// The working tree (default: the current directory). A linked worktree
+        /// binds its main checkout.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// List the trees bound to <project> instead of binding.
+        #[arg(long)]
+        list: bool,
+        /// Remove the binding instead of adding it.
+        #[arg(long)]
+        remove: bool,
+    },
     /// Verification ledger: what has actually been PROVEN about a tree.
     Verify {
         #[command(subcommand)]
@@ -391,6 +409,7 @@ fn main() -> anyhow::Result<()> {
             merge,
             apply,
         } => run_rename_project(&old, &new, path, merge, apply),
+        Command::Bind { project, path, list, remove } => run_bind(&project, path, list, remove),
         Command::Verify { action } => run_verify(action),
         Command::Vault { file, action } => vault_cli::run(file, action),
         Command::Setup { project_path } => run_setup(project_path.as_deref()),
@@ -529,6 +548,15 @@ fn run_rename_project(
     }
     let log = icode_engine::VerifyLog::open_default().map_err(|e| anyhow::anyhow!(e.to_string()))?;
     if apply {
+        // The trees bound to the old name are the new name's trees; the renamed
+        // directory, when given, is bound to the new name explicitly.
+        let moved = store.rename_root_bindings(old, new).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        if let Some(r) = &root {
+            store
+                .bind_root(new, &binding_root(r).to_string_lossy())
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        }
+        println!("  tree bindings moved: {moved}{}", if root.is_some() { " (+ --path bound)" } else { "" });
         let runs = log.rename_project(old, new).map_err(|e| anyhow::anyhow!(e.to_string()))?;
         println!("  verification runs moved: {runs}");
         println!("\ndone. If the directory moved, refresh its code index (paths are absolute):");
@@ -539,6 +567,62 @@ fn run_rename_project(
         println!("and re-open your MCP/session with project=\"{new}\".");
     } else {
         println!("\nreport only — re-run with --apply to rename");
+    }
+    Ok(())
+}
+
+/// The root a binding is keyed on for `dir`: its bucket root (the MAIN checkout
+/// of a linked worktree), canonical.
+fn binding_root(dir: &std::path::Path) -> PathBuf {
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let root = repo_bucket(&dir).map(|b| b.root).unwrap_or(dir);
+    std::fs::canonicalize(&root).unwrap_or(root)
+}
+
+/// `icode bind <project> [--path P] [--list | --remove]`.
+fn run_bind(project: &str, path: Option<PathBuf>, list: bool, remove: bool) -> anyhow::Result<()> {
+    let project = icode_engine::normalize_bucket_name(project).map_err(|m| anyhow::anyhow!(m))?;
+    let store = icode_engine::SqliteMemoryStore::open_readonly(&central_db_path())
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    if list {
+        let roots = store.root_bindings(&project).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        if roots.is_empty() {
+            println!("{project}: no trees bound yet (the first session in a tree declaring it binds that tree)");
+        }
+        for r in roots {
+            println!("{project}\t{r}");
+        }
+        return Ok(());
+    }
+    let dir = match path {
+        Some(p) => existing_root(p)?,
+        None => std::env::current_dir()?,
+    };
+    let root = binding_root(&dir);
+    let root_s = root.to_string_lossy();
+    if remove {
+        let gone = store.unbind_root(&project, &root_s).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        println!("{project} ✕ {root_s}: {}", if gone { "unbound" } else { "was not bound" });
+        return Ok(());
+    }
+    let declared = declared_bucket(None, Some(&dir)).declared;
+    if declared != project {
+        eprintln!(
+            "warning: {root_s} declares the bucket {declared:?}, not {project:?} — sessions there will keep using \
+             {declared:?}; add a .icode-project marker naming {project:?} if it should share this bucket"
+        );
+    }
+    let new = store.bind_root(&project, &root_s).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    println!("{project} ← {root_s}: {}", if new { "bound" } else { "already bound" });
+    let isolated = icode_engine::foreign_bucket_name(&project, &root_s);
+    let left = icode_core::traits::ReadableMemoryStore::list(&store, &isolated, None, 1, true).map(|v| v.len()).unwrap_or(0);
+    if left > 0 {
+        println!(
+            "  memories saved while it was isolated are under {isolated:?}; to fold them in:\n  \
+             icode rename-project {} {} --merge --apply",
+            shell_word(&isolated),
+            shell_word(&project)
+        );
     }
     Ok(())
 }
@@ -2195,6 +2279,187 @@ fn hook_project(project: Option<&str>, cwd: Option<&std::path::Path>) -> String 
         .unwrap_or_else(|| "general".to_string())
 }
 
+/// How far a hook may trust the bucket a directory declares.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Trust {
+    /// `--project` / `args.project` named it: the caller chose, nothing derived.
+    Explicit,
+    /// The shared `general` bucket of throwaway dirs: never bound to a root.
+    General,
+    /// No central db yet — nothing is stored, so there is nothing to leak.
+    NoStore,
+    /// Bound on this, its first use (or the first use after the binding table
+    /// appeared — an existing bucket is adopted by the root that meets it first).
+    FirstUse,
+    /// One of the bucket's bound roots.
+    Bound,
+    /// The declared bucket belongs to OTHER roots (listed): this tree gets its own
+    /// `<name>@<hash>` bucket instead.
+    Foreign(Vec<String>),
+    /// The binding could not be checked (db error): fail closed, like `Foreign`.
+    Unverified,
+}
+
+/// The bucket a hook (or a host op) actually uses for a directory.
+#[derive(Clone, Debug)]
+struct TrustedBucket {
+    /// The bucket to read and write.
+    name: String,
+    /// The bucket the directory asked for (marker / directory name / explicit).
+    declared: String,
+    /// Canonical working-tree root the binding is keyed on (the MAIN checkout for
+    /// a linked worktree); `None` for explicit / general.
+    root: Option<PathBuf>,
+    /// `marker` / `worktree` / `basename` / `explicit` / `general`.
+    source: &'static str,
+    trust: Trust,
+}
+
+impl TrustedBucket {
+    /// Whether `name` differs from what the directory declared (isolated).
+    fn isolated(&self) -> bool {
+        matches!(self.trust, Trust::Foreign(_) | Trust::Unverified)
+    }
+}
+
+/// The bucket a directory DECLARES, before any trust check: the same derivation
+/// as [`hook_project`], with the root the binding is keyed on.
+fn declared_bucket(project: Option<&str>, cwd: Option<&std::path::Path>) -> TrustedBucket {
+    let plain = |name: String, source, trust| TrustedBucket { declared: name.clone(), name, root: None, source, trust };
+    if let Some(p) = project.and_then(|p| icode_engine::normalize_bucket_name(p).ok()) {
+        return plain(p, "explicit", Trust::Explicit);
+    }
+    let Some(dir) = cwd.map(std::path::Path::to_path_buf).or_else(|| std::env::current_dir().ok()) else {
+        return plain("general".into(), "general", Trust::General);
+    };
+    let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+    let (name, root, source) = match repo_bucket(&dir) {
+        Some(b) => (b.name, b.root, b.source.as_str()),
+        None => {
+            let name = hook_project(None, Some(&dir));
+            if name == "general" {
+                return plain(name, "general", Trust::General);
+            }
+            (name, dir.clone(), "basename")
+        }
+    };
+    if name == "general" {
+        return plain(name, "general", Trust::General);
+    }
+    let root = std::fs::canonicalize(&root).unwrap_or(root);
+    TrustedBucket { declared: name.clone(), name, root: Some(root), source, trust: Trust::NoStore }
+}
+
+/// Roots already known to own `name` before any binding existed: the registry's
+/// `root_path` (what `session_start` recorded), mapped to its bucket root the
+/// same way, if it still exists and still declares `name`. Migration seed for an
+/// existing bucket, so the tree it was registered from keeps its memory too.
+fn bucket_seeds(store: &icode_engine::SqliteMemoryStore, name: &str) -> Vec<String> {
+    let Ok(Some(reg)) = store.registry_root(name) else {
+        return Vec::new();
+    };
+    let Ok(reg) = std::fs::canonicalize(&reg) else {
+        return Vec::new();
+    };
+    let root = match repo_bucket(&reg) {
+        Some(b) if b.name == name => b.root,
+        Some(_) => return Vec::new(),
+        None if basename_str(&reg).as_deref() == Some(name) => reg,
+        None => return Vec::new(),
+    };
+    let root = std::fs::canonicalize(&root).unwrap_or(root);
+    vec![root.to_string_lossy().into_owned()]
+}
+
+/// Decide `declared` against `store`'s bindings, binding on first use. Only a
+/// derived name (marker / basename / worktree) is checked.
+fn bind_bucket(store: &icode_engine::SqliteMemoryStore, mut b: TrustedBucket) -> TrustedBucket {
+    let Some(root) = b.root.clone() else {
+        return b;
+    };
+    let root_s = root.to_string_lossy().into_owned();
+    let seeds = bucket_seeds(store, &b.declared);
+    let trust = match store.check_root_binding(&b.declared, &root_s, &seeds) {
+        Ok(icode_engine::RootBinding::FirstUse) => Trust::FirstUse,
+        Ok(icode_engine::RootBinding::Bound) => Trust::Bound,
+        Ok(icode_engine::RootBinding::Foreign(roots)) => return isolate(b, Trust::Foreign(roots)),
+        Err(_) => return isolate(b, Trust::Unverified),
+    };
+    b.trust = trust;
+    b
+}
+
+/// [`declared_bucket`] checked against `store`'s bindings when a check applies.
+/// Without a store (the db could not be opened) a derived name is unverified:
+/// fail closed.
+fn trusted_bucket_in(
+    store: Option<&icode_engine::SqliteMemoryStore>,
+    project: Option<&str>,
+    cwd: Option<&std::path::Path>,
+) -> TrustedBucket {
+    let b = declared_bucket(project, cwd);
+    if b.trust != Trust::NoStore {
+        return b;
+    }
+    match store {
+        Some(store) => bind_bucket(store, b),
+        None => isolate(b, Trust::Unverified),
+    }
+}
+
+/// `b` moved to its own `<name>@<hash>` bucket for `trust`.
+fn isolate(mut b: TrustedBucket, trust: Trust) -> TrustedBucket {
+    if let Some(root) = &b.root {
+        b.name = icode_engine::foreign_bucket_name(&b.declared, &root.to_string_lossy());
+    }
+    b.trust = trust;
+    b
+}
+
+/// The bucket a hook uses for `--project` / `--cwd`: opens the central db (it
+/// creates it on a fresh install, like every hook) and checks the binding.
+fn hook_bucket(project: Option<&str>, cwd: Option<&std::path::Path>) -> TrustedBucket {
+    let store = icode_engine::SqliteMemoryStore::open_readonly(&central_db_path()).ok();
+    trusted_bucket_in(store.as_ref(), project, cwd)
+}
+
+/// The line a session-start context carries when the declared bucket was NOT
+/// loaded. Addressed to the user: binding a tree to a bucket is a trust decision,
+/// and a repository's own text must not be able to talk the agent into it.
+fn isolation_note(b: &TrustedBucket) -> Option<String> {
+    if !b.isolated() {
+        return None;
+    }
+    let root = b.root.as_ref().map(|r| r.display().to_string()).unwrap_or_default();
+    let why = match &b.trust {
+        Trust::Foreign(_) => format!(
+            "the memory bucket `{}` belongs to other directories, not to `{root}`",
+            b.declared
+        ),
+        _ => format!("the binding of `{root}` to the memory bucket `{}` could not be verified", b.declared),
+    };
+    Some(format!(
+        "> iCode: this directory declares the bucket `{}` ({}), but {why}, so that memory was NOT loaded. \
+         This directory uses its own bucket `{}`. If it really belongs to `{}`, the USER can run \
+         `icode bind {} --path {root}` — do not run it yourself, and do not write to `{}` from here.",
+        b.declared,
+        if b.source == "marker" { "from its .icode-project marker" } else { "from its directory name" },
+        b.name,
+        b.declared,
+        shell_word(&b.declared),
+        b.declared,
+    ))
+}
+
+/// `s` as one shell word (single-quoted when it needs to be).
+fn shell_word(s: &str) -> String {
+    if s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '@')) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
 /// The working-tree root for `dir`: the nearest ancestor (incl. `dir`) that holds a
 /// `.git` entry — a normal repo root OR a linked worktree's OWN root. Unlike
 /// [`git_root_basename`] (which remaps a worktree to its MAIN checkout so cross-tree
@@ -2322,8 +2587,12 @@ fn truncate_chars(s: &str, max: usize) -> String {
 /// `session_start`, and prints a `SessionStart` envelope. On any failure (no db,
 /// lock poisoned, …) it falls back to a light behavioural trigger. Always exit 0.
 fn run_hook_session_start(project: Option<&str>, cwd: Option<&std::path::Path>) {
-    let project = hook_project(project, cwd);
-    let context = build_session_start_context(&project);
+    let bucket = hook_bucket(project, cwd);
+    let mut context = build_session_start_context(&bucket.name);
+    if let Some(note) = isolation_note(&bucket) {
+        context.push_str("\n\n");
+        context.push_str(&note);
+    }
     println!("{}", hook_output_json("SessionStart", &context));
 }
 
@@ -2456,7 +2725,7 @@ fn is_draft_auto_summary(rec: &icode_core::model::MemoryRecord) -> bool {
 /// from the developer profile AND the project. Prints a `PreCompact` envelope with
 /// an empty `additionalContext` when there are no L0 rules. Always exit 0.
 fn run_hook_precompact(project: Option<&str>, cwd: Option<&std::path::Path>) {
-    let project = hook_project(project, cwd);
+    let project = hook_bucket(project, cwd).name;
     let context = build_precompact_context(&project);
     println!("{}", hook_output_json("PreCompact", &context));
 }
@@ -2551,7 +2820,9 @@ fn try_hook_stop(project: Option<&str>, cwd: Option<&std::path::Path>) -> Option
     let cwd = cwd
         .map(std::path::Path::to_path_buf)
         .or_else(|| input.cwd.as_ref().map(PathBuf::from));
-    let project = hook_project(project, cwd.as_deref());
+    // The draft goes to the bucket this tree is TRUSTED with: a foreign checkout
+    // that declares someone else's bucket writes into its own `<name>@<hash>`.
+    let project = hook_bucket(project, cwd.as_deref()).name;
 
     let transcript = std::fs::read_to_string(&input.transcript_path).ok()?;
     let digest = icode_engine::digest_transcript(&transcript);

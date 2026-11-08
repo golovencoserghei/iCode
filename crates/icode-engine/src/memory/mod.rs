@@ -110,6 +110,18 @@ pub fn project_marker(root: &std::path::Path) -> Option<String> {
 }
 
 pub use neutralize::neutralize_for_model;
+
+/// The bucket a working tree gets when the name it declares (marker or
+/// directory name) belongs to OTHER roots: `<name>@<8 hex of sha256(root)>`.
+/// Stable per root, so the tree keeps its own memory across sessions, and
+/// visibly derived from the name it asked for.
+pub fn foreign_bucket_name(name: &str, root: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(root.as_bytes());
+    let hex: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+    let stem: String = name.chars().take(180).collect();
+    format!("{}@{hex}", stem.trim_end())
+}
 pub use curate::{curate, Archived, CurateConfig, CurateReport, DuplicatePair};
 pub use ranking::{effective_score, is_l0, rank};
 pub use redact::{redact_secrets, Redaction};
@@ -122,7 +134,7 @@ pub use stop_hook::{
     auto_summary_content, digest_transcript, parse_stop_input, remove_auto_summary,
     upsert_auto_summary, StopHookInput, TranscriptDigest,
 };
-pub use store::{validate_project_name, RenameReport, SqliteMemoryStore};
+pub use store::{validate_project_name, RenameReport, RootBinding, SqliteMemoryStore};
 pub use wal::WalStore;
 
 #[cfg(test)]

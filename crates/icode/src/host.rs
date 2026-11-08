@@ -10,7 +10,9 @@
 //!   reply it cannot use as "no memory this turn", so iCode can never break a turn.
 //!
 //! Reads open the central db `SQLITE_OPEN_READ_ONLY` with a short busy timeout and
-//! never write anything back (no DDL, no `user_version`, no access warm-up); the
+//! never write anything back (no DDL, no `user_version`, no access warm-up) — with
+//! one exception: resolving a directory's bucket (`project`, and `prime`/`impact`
+//! without `project`) binds a bucket to the tree that meets it FIRST, once; the
 //! code index is opened read-only and never created. Writes use a longer busy
 //! timeout. Every op that touches one record checks that it belongs to
 //! `args.project` (`foreign_record` otherwise).
@@ -357,15 +359,61 @@ fn scored_json(rec: &MemoryRecord, score: f64, now: DateTime<Utc>) -> Value {
 // ──────────────────────────── project / prime ────────────────────────────
 
 /// `project {cwd}` → which memory bucket a directory belongs to.
+///
+/// `name` is the bucket the directory is TRUSTED with (see the hooks'
+/// `TrustedBucket`): the bucket it declares when this tree is bound to it, else
+/// its own `<declared>@<hash>`. `declared` is what the marker / directory name
+/// asked for, `binding` how the two relate: `bound` / `first-use` (this call bound
+/// it — the one write a read op may make, once per bucket) / `foreign` /
+/// `unbound` (no central db yet: nothing stored, nothing to leak) / `general`.
 fn op_project(args: &Map<String, Value>) -> HostResult {
     let cwd = PathBuf::from(req_str(args, "cwd")?);
     let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
-    let (name, root, source) = match super::repo_bucket(&cwd) {
-        Some(b) => (b.name, b.root, b.source.as_str()),
-        None => (super::hook_project(None, Some(&cwd)), cwd.clone(), "basename"),
+    let b = host_bucket(&cwd)?;
+    let root = b.root.clone().unwrap_or_else(|| cwd.clone());
+    let shared = !b.isolated() && bucket_is_shared(&b.name, &root, b.source);
+    let binding = match &b.trust {
+        super::Trust::Bound => "bound",
+        super::Trust::FirstUse => "first-use",
+        super::Trust::Foreign(_) => "foreign",
+        super::Trust::Unverified => "unverified",
+        super::Trust::NoStore => "unbound",
+        super::Trust::General | super::Trust::Explicit => "general",
     };
-    let shared = bucket_is_shared(&name, &root, source);
-    Ok(json!({ "name": name, "root": root.to_string_lossy(), "source": source, "shared": shared }))
+    let source = if b.source == "general" { "basename" } else { b.source };
+    Ok(json!({
+        "name": b.name,
+        "declared": b.declared,
+        "root": root.to_string_lossy(),
+        "source": source,
+        "shared": shared,
+        "binding": binding,
+    }))
+}
+
+/// The trusted bucket of `dir` for a host op. Reads first: a bucket that already
+/// has bound roots is decided without a write. Only a bucket met for the first
+/// time is bound (one short write); with no central db there is nothing stored,
+/// so the declared name is returned unbound.
+fn host_bucket(dir: &Path) -> Result<super::TrustedBucket, HostError> {
+    let b = super::declared_bucket(None, Some(dir));
+    if b.trust != super::Trust::NoStore {
+        return Ok(b);
+    }
+    let Some(store) = open_read()? else {
+        return Ok(b);
+    };
+    let bound = store.root_bindings(&b.declared).map_err(db_error)?;
+    drop(store);
+    let root = b.root.as_ref().map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
+    if bound.contains(&root) {
+        return Ok(super::TrustedBucket { trust: super::Trust::Bound, ..b });
+    }
+    if !bound.is_empty() {
+        return Ok(super::isolate(b, super::Trust::Foreign(bound)));
+    }
+    let base = open_write()?;
+    Ok(super::bind_bucket(&base, b))
 }
 
 /// Whether the bucket is known to hold another repository's memory too: a marker
@@ -378,6 +426,16 @@ fn bucket_is_shared(name: &str, root: &Path, source: &str) -> bool {
     let Ok(Some(store)) = open_read() else {
         return false;
     };
+    // Another bound tree that still exists shares the bucket.
+    let here = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if store
+        .root_bindings(name)
+        .unwrap_or_default()
+        .iter()
+        .any(|r| Path::new(r) != here && Path::new(r).is_dir())
+    {
+        return true;
+    }
     let Ok(Some(registered)) = store.registry_root(name) else {
         return false;
     };
@@ -406,7 +464,7 @@ fn op_prime(args: &Map<String, Value>) -> HostResult {
         Some(p) => check_project(p)?,
         None => {
             let cwd = req_str(args, "cwd")?;
-            super::hook_project(None, Some(Path::new(cwd)))
+            host_bucket(Path::new(cwd))?.name
         }
     };
     let Some(store) = open_read()? else {
@@ -1085,7 +1143,7 @@ fn op_impact(args: &Map<String, Value>) -> HostResult {
     let files: Vec<String> = files.into_iter().filter(|f| !f.trim().is_empty()).take(20).collect();
     let project = match opt_str(args, "project")? {
         Some(p) => check_project(p)?,
-        None => super::hook_project(None, Some(&root)),
+        None => host_bucket(&root)?.name,
     };
 
     let code = SqliteCodeStore::open_existing_readonly(&root, READ_BUSY_MS).map_err(db_error)?;
