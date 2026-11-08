@@ -1885,12 +1885,16 @@ fn proc_exe_deleted(pid: &str) -> bool {
 /// it does not stop in time it is kept: an old watcher beats none.
 fn current_daemon(root: &std::path::Path) -> Option<i32> {
     let (pid, version) = daemon_info(root)?;
-    let why = daemon_outdated(
+    // A current daemon is the common case: return it. (`?` here used to turn
+    // "not outdated" into "no daemon", so every serve restarted a live watcher.)
+    let Some(why) = daemon_outdated(
         version.as_deref(),
         proc_exe_deleted(&pid.to_string()),
         proc_exe_deleted("self"),
         icode_engine::DAEMON_VERSION,
-    )?;
+    ) else {
+        return Some(pid);
+    };
     let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
     if !cmdline_is_icode(&cmdline) {
         return Some(pid); // the lock's pid is not an icode process: do not signal it
