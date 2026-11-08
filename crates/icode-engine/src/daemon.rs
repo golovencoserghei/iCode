@@ -42,7 +42,8 @@ use notify::{EventKind, RecursiveMode};
 use notify_debouncer_full::{new_debouncer, DebounceEventResult};
 
 use crate::index::{
-    delete_one_file_noting, error_fingerprint, index_one_file_noting, index_path, is_excluded_below, is_in_linked_worktree,
+    delete_one_file_noting, error_fingerprint, index_one_file_noting, index_path, is_excluded_below, is_gitignored_below,
+    is_in_linked_worktree,
     is_supported_source, reconcile_by_stat,
 };
 use crate::store::{is_busy_error, SqliteCodeStore};
@@ -533,6 +534,29 @@ pub fn process_batch(root: &Path, store: &SqliteCodeStore, mut paths: Vec<PathBu
             continue;
         }
 
+        // A `.gitignore` edit changes WHICH files belong to the tree: reconcile the
+        // directory it governs (the walk applies the new rules — newly ignored files
+        // leave the index, newly un-ignored ones join it).
+        if path.file_name().is_some_and(|n| n == ".gitignore") {
+            let dir = path.parent().unwrap_or(root);
+            match reconcile_by_stat(root, store, dir) {
+                Ok(s) => {
+                    if s.files_indexed + s.files_deleted > 0 {
+                        relevant = true;
+                        reindexed += s.files_indexed;
+                        deleted += s.files_deleted;
+                    }
+                }
+                Err(e) => log(&format!("daemon: .gitignore sync failed {} ({e})", dir.display())),
+            }
+            continue;
+        }
+        // What git ignores (a bundler's output, vendored references) the walk skips,
+        // so its events must not bring it back.
+        if is_gitignored_below(root, &path) {
+            continue;
+        }
+
         // A DIRECTORY event carries one path for a whole subtree: `mv dir` into
         // the tree reports only the directory's creation, `mv dir` out of it only
         // its removal. Handled per file, the moved-in files were never indexed and
@@ -568,6 +592,9 @@ pub fn process_batch(root: &Path, store: &SqliteCodeStore, mut paths: Vec<PathBu
                 // `touch`, a container remounting the tree). `index_one_file` now
                 // hash-skips those and reports them as skipped, so an idle project
                 // costs a read + a hash instead of a reparse.
+                // Grew past the size cap: its rows were dropped. That IS a change —
+                // callers elsewhere lost a definition and the ranks moved.
+                Ok(s) if s.files_deleted > 0 => deleted += 1,
                 Ok(s) if s.files_indexed == 0 => {}
                 Ok(_) => reindexed += 1,
                 // Contention, not bad input: the file is fine, the db was busy.

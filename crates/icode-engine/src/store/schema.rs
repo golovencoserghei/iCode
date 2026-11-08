@@ -163,6 +163,10 @@ CREATE INDEX IF NOT EXISTS idx_calls_file ON calls(file_id);
 CREATE INDEX IF NOT EXISTS idx_calls_callee ON calls(callee);
 CREATE INDEX IF NOT EXISTS idx_calls_caller ON calls(caller);
 CREATE INDEX IF NOT EXISTS idx_calls_resolved ON calls(resolved_callee);
+-- Path-scoped re-grading (`resolve_call_edges(Some(path))`, run per changed file)
+-- filters on `calls.path`; without this every such pass was a full table scan.
+-- `IF NOT EXISTS`: an existing index gains it on the next open, nothing rebuilt.
+CREATE INDEX IF NOT EXISTS idx_calls_path ON calls(path);
 
 -- ──────────────────────────── routes ────────────────────────────
 

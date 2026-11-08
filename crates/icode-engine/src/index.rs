@@ -12,7 +12,6 @@ use icode_core::model::{Call, ClassDef, CodeChunk, FileRecord, FunctionDef, Impo
 use icode_core::traits::{CodeReadStore, CodeWriteStore};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
-use walkdir::WalkDir;
 
 use crate::chunk::chunks_for_file;
 use crate::parse::{
@@ -158,34 +157,131 @@ pub fn walk_source_files(root: &Path) -> Vec<std::path::PathBuf> {
 /// deleted and was purged from the graph; callers now spare paths under them.
 pub fn walk_source_files_reporting(root: &Path) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
     let mut failed: Vec<std::path::PathBuf> = Vec::new();
-    let files = WalkDir::new(root)
-        .into_iter()
-        .filter_entry(|e| {
+    let walk_root = root.to_path_buf();
+    let mut builder = ignore::WalkBuilder::new(root);
+    builder
+        // Only git's own rules — `.gitignore` (nested, and in parents of the root up
+        // to the repo), `.git/info/exclude` — and only inside a git repository
+        // (`require_git`): a tree outside git is walked exactly as before. Hidden
+        // files stay in (the old walk had no hidden filter); the user-global
+        // excludes file is not read, so the index does not depend on the machine.
+        .standard_filters(false)
+        .git_ignore(true)
+        .git_exclude(true)
+        .parents(true)
+        .require_git(true)
+        .filter_entry(move |e| {
             // The walk root itself is never excluded, whatever it is named: only
             // directories BELOW it are matched (a project checked out as `…/build`
             // is still a project).
+            let is_dir = e.file_type().is_some_and(|t| t.is_dir());
             !(e.depth() > 0 && is_excluded_dir(e.path()))
-                && !(e.depth() > 0 && e.file_type().is_dir() && is_linked_worktree_below(root, e.path()))
-        })
+                && !(e.depth() > 0 && is_dir && is_linked_worktree_below(&walk_root, e.path()))
+        });
+    let files = builder
+        .build()
         .filter_map(|e| match e {
             Ok(e) => Some(e),
             Err(err) => {
                 tracing::warn!("index: walk error ({err}) — files below it are kept as they are");
-                failed.push(err.path().unwrap_or(root).to_path_buf());
+                failed.push(walk_error_path(&err).unwrap_or(root).to_path_buf());
                 None
             }
         })
-        .filter(|e| e.file_type().is_file())
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
         .map(|e| e.into_path())
         .filter(|p| language_for(p).is_some())
         .collect();
     (files, failed)
 }
 
+/// The path an `ignore` walk error is about, through its wrapper variants.
+fn walk_error_path(err: &ignore::Error) -> Option<&Path> {
+    match err {
+        ignore::Error::WithPath { path, .. } => Some(path),
+        ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => walk_error_path(err),
+        ignore::Error::Partial(errs) => errs.iter().find_map(walk_error_path),
+        _ => None,
+    }
+}
+
 /// Whether `key` (an indexed path) lies at or below a path the walk failed to read.
 fn under_unreadable(key: &str, failed: &[std::path::PathBuf]) -> bool {
     let p = Path::new(key);
     failed.iter().any(|f| p.starts_with(f))
+}
+
+/// Whether `path` (below `root`) is ignored by git — the per-event form of the
+/// `.gitignore` rule [`walk_source_files`] applies, for the daemon and anything
+/// else that sees one path at a time. Works for a path that no longer exists.
+///
+/// Mirrors git: every `.gitignore` from the repository top down to the path's
+/// directory plus `.git/info/exclude`, the deepest matching rule wins, and a path
+/// inside an ignored directory is ignored whatever a deeper rule says. `false` when
+/// `root` is not inside a git repository (nothing is ignored there, as before).
+pub fn is_gitignored_below(root: &Path, path: &Path) -> bool {
+    use ignore::gitignore::{Gitignore, GitignoreBuilder};
+    use ignore::Match;
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    if rel.as_os_str().is_empty() {
+        return false;
+    }
+    let Some(top) = root.ancestors().find(|a| a.join(".git").exists()) else {
+        return false;
+    };
+    let load = |dir: &Path, file: &Path| -> Option<Gitignore> {
+        if !file.is_file() {
+            return None;
+        }
+        let mut b = GitignoreBuilder::new(dir);
+        b.add(file);
+        b.build().ok().filter(|g| !g.is_empty())
+    };
+    // Matchers from the shallowest directory down; `exclude` is below them all.
+    let mut matchers: Vec<(std::path::PathBuf, Gitignore)> = Vec::new();
+    let exclude = load(top, &top.join(".git/info/exclude"));
+    let mut dir = top.to_path_buf();
+    let mut chain: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(up) = root.strip_prefix(top) {
+        for c in up.components().chain(rel.components()) {
+            chain.push(dir.clone());
+            dir.push(c);
+        }
+    }
+    // `chain` = every directory from `top` to the path's parent; `dir` = the path.
+    for d in &chain {
+        if let Some(g) = load(d, &d.join(".gitignore")) {
+            matchers.push((d.clone(), g));
+        }
+    }
+    // Every prefix from the root's first child down to the path itself.
+    let mut prefix = root.to_path_buf();
+    let n = rel.components().count();
+    for (i, c) in rel.components().enumerate() {
+        prefix.push(c);
+        let is_dir = i + 1 < n || prefix.is_dir();
+        let mut decided = Match::None;
+        for (d, g) in matchers.iter().rev() {
+            if !prefix.starts_with(d) || prefix == *d {
+                continue;
+            }
+            decided = g.matched(&prefix, is_dir).map(|_| ());
+            if !decided.is_none() {
+                break;
+            }
+        }
+        if decided.is_none() {
+            if let Some(g) = &exclude {
+                decided = g.matched(&prefix, is_dir).map(|_| ());
+            }
+        }
+        if decided.is_ignore() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Walk `root` recursively and bring the index into lock-step with disk — an
@@ -418,8 +514,13 @@ pub fn reconcile_by_stat(root: &Path, store: &SqliteCodeStore, under: &Path) -> 
             continue;
         }
         // The whole-graph `resolve_call_edges(None)` below re-grades every edge, so
-        // the per-file cross-file re-grade would only repeat it.
-        match index_one_file_scoped(path, store, root) {
+        // neither the per-file re-grade of this file's own edges nor the cross-file
+        // one would add anything — and per file they made the pass quadratic.
+        match index_one_file_unresolved(path, store, root) {
+            Ok(s) if s.files_deleted > 0 => {
+                any_change = true; // grew past the size cap and left the index
+                stats.files_deleted += s.files_deleted;
+            }
             Ok(s) if s.files_indexed == 0 => stats.files_skipped += 1,
             Ok(s) => {
                 any_change = true;
@@ -557,6 +658,7 @@ fn write_parsed(store: &SqliteCodeStore, pf: &ParsedFile) -> Result<FileCounts> 
         calls: pf.calls.len() as u64,
         routes: pf.routes.len() as u64,
         code_chunks: pf.chunks.len() as u64,
+        removed: false,
     })
 }
 
@@ -647,9 +749,9 @@ pub fn index_one_file_noting(
     let before = store.function_names_in_file(&key)?;
     let stats = index_one_file_scoped(path, store, root)?;
     let after = store.function_names_in_file(&key)?;
-    // An oversize file is dropped yet reported as skipped: compare the name sets
+    // An oversize file is dropped (reported as deleted): compare the name sets
     // too, so its vanished definitions still re-grade their callers.
-    if stats.files_indexed > 0 || before != after {
+    if stats.files_indexed > 0 || stats.files_deleted > 0 || before != after {
         touched.extend(before);
         touched.extend(after);
     }
@@ -666,7 +768,26 @@ pub fn delete_one_file_noting(store: &SqliteCodeStore, key: &str, touched: &mut 
 
 /// Re-index one file and re-grade only ITS outgoing edges (no cross-file pass).
 fn index_one_file_scoped(path: &Path, store: &SqliteCodeStore, root: &Path) -> Result<IndexStats> {
+    let stats = index_one_file_unresolved(path, store, root)?;
+    if stats.files_indexed > 0 {
+        // Re-grade this file's outgoing edges against the (already-complete)
+        // functions table. Scoped to the one path for speed — the rest of the
+        // project is already resolved; edges INTO this file's definitions are the
+        // caller's cross-file re-grade (see `index_one_file_noting`).
+        store.resolve_call_edges(Some(&path.to_string_lossy()))?;
+    }
+    Ok(stats)
+}
+
+/// Re-index one file WITHOUT re-grading any edge — for a caller that runs the
+/// whole-graph `resolve_call_edges(None)` once at the end (`reconcile_by_stat`).
+fn index_one_file_unresolved(path: &Path, store: &SqliteCodeStore, root: &Path) -> Result<IndexStats> {
     let counts = index_file(path, store, root)?;
+    // Dropped for size: its rows are gone — a DELETION, so the caller's
+    // whole-graph follow-up (cross-file re-grade, ranks) must run.
+    if counts.removed {
+        return Ok(IndexStats { files_deleted: 1, ..Default::default() });
+    }
     // `index_file` returns zeroed counts when the content hash matched and it skipped
     // the reparse. Report that as SKIPPED, not indexed: the daemon uses this to decide
     // whether anything actually changed, and a false "indexed" makes it redo the
@@ -674,11 +795,6 @@ fn index_one_file_scoped(path: &Path, store: &SqliteCodeStore, root: &Path) -> R
     if counts.is_empty() {
         return Ok(IndexStats { files_skipped: 1, ..Default::default() });
     }
-    // Re-grade this file's outgoing edges against the (already-complete) functions
-    // table. Scoped to the one path for speed — the rest of the project is already
-    // resolved; only edges whose target def CHANGED in this file could drift, which
-    // a subsequent touch of that file heals.
-    store.resolve_call_edges(Some(&path.to_string_lossy()))?;
     Ok(IndexStats {
         files_indexed: 1,
         functions: counts.functions,
@@ -769,11 +885,28 @@ fn is_linked_worktree_dir(dir: &Path) -> bool {
         return false;
     };
     let gitdir = Path::new(gitdir.trim());
-    gitdir.file_name().is_some()
-        && gitdir
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|n| n == "worktrees")
+    let Some(parent) = gitdir.file_name().and(gitdir.parent()) else {
+        return false;
+    };
+    if parent.file_name().is_none_or(|n| n != "worktrees") {
+        return false;
+    }
+    // `…/worktrees/<name>` alone is not enough: a SUBMODULE whose name starts with
+    // `worktrees/` lives at `.git/modules/worktrees/<name>`. When the gitdir is on
+    // disk git itself settles it — a linked worktree's gitdir has a `commondir`
+    // file, a submodule's does not (this also keeps worktrees OF a submodule,
+    // `.git/modules/<sub>/worktrees/<name>`, recognised). Otherwise fall back to the
+    // shape: the `worktrees` directory must sit right in a git dir (`.git`, or a
+    // bare `<repo>.git`).
+    let on_disk = if gitdir.is_absolute() { gitdir.to_path_buf() } else { dir.join(gitdir) };
+    if on_disk.is_dir() {
+        return on_disk.join("commondir").is_file();
+    }
+    parent
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == ".git" || n.ends_with(".git"))
 }
 
 /// Whether the changed `path` lies inside a linked worktree below `root` — the
@@ -796,6 +929,9 @@ struct FileCounts {
     calls: u64,
     routes: u64,
     code_chunks: u64,
+    /// The file was in the index and has just been dropped from it (it grew past
+    /// the size cap). Nothing was written, but the graph DID change.
+    removed: bool,
 }
 
 impl FileCounts {
@@ -829,8 +965,10 @@ fn index_file(path: &Path, store: &SqliteCodeStore, root: &Path) -> Result<FileC
             path.display(),
             max_file_bytes()
         );
-        store.delete_file(&path.to_string_lossy())?;
-        return Ok(FileCounts::default());
+        let key = path.to_string_lossy();
+        let removed = store.stat_file(&key)?.is_some();
+        store.delete_file(&key)?;
+        return Ok(FileCounts { removed, ..Default::default() });
     }
 
     let source = std::fs::read_to_string(path).map_err(|e| Error::Io(e.to_string()))?;
@@ -999,7 +1137,25 @@ mod exclude_tests {
         git_file(&root.join("lib2"), "/repo/.git/worktrees/wt/modules/lib2");
         src(&root.join("lib2"), "lib2.rs");
 
-        assert_eq!(walked(root), vec!["lib2/lib2.rs", "main.rs", "nested/inner.rs", "vendored/sub.rs"]);
+        // A submodule NAMED `worktrees/…`: its gitdir is `.git/modules/worktrees/x`.
+        std::fs::create_dir_all(root.join(".git/modules/worktrees/x")).unwrap();
+        git_file(&root.join("x"), "../.git/modules/worktrees/x");
+        src(&root.join("x"), "x.rs");
+        // Same shape, gitdir not on disk: decided by the path alone.
+        git_file(&root.join("y"), "/repo/.git/modules/worktrees/y");
+        src(&root.join("y"), "y.rs");
+        // A real linked worktree OF a submodule (its gitdir has `commondir`): skipped.
+        std::fs::create_dir_all(root.join(".git/modules/sub/worktrees/w")).unwrap();
+        std::fs::write(root.join(".git/modules/sub/worktrees/w/commondir"), "../..\n").unwrap();
+        git_file(&root.join("w"), "../.git/modules/sub/worktrees/w");
+        src(&root.join("w"), "w.rs");
+        // The main worktree's gitdir is on disk too: needs `commondir` to count.
+        std::fs::write(root.join(".git/worktrees/wt/commondir"), "../..\n").unwrap();
+
+        assert_eq!(
+            walked(root),
+            vec!["lib2/lib2.rs", "main.rs", "nested/inner.rs", "vendored/sub.rs", "x/x.rs", "y/y.rs"]
+        );
 
         // The daemon's per-event form agrees, including for a deleted path.
         assert!(is_in_linked_worktree(root, &root.join("wt/dup.rs")));

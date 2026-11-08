@@ -460,6 +460,7 @@ impl SqliteCodeStore {
                     // name-based resolution cannot know the type; excluding test doubles
                     // removes the class of homonym that causes this, without pretending to
                     // do type inference.
+                    &format!(
                     "SELECT c.callee, COUNT(*) AS n FROM calls c \
                      WHERE c.module = ?1 \
                        AND c.callee IN ( \
@@ -468,9 +469,9 @@ impl SqliteCodeStore {
                        AND NOT (c.is_method = 1 AND c.callee IN ( \
                              SELECT name FROM functions \
                              WHERE module = ?1 AND is_test = 0 \
-                               AND instr(qualified_name, '.') = 0 \
-                               AND instr(qualified_name, ':') = 0)) \
-                     GROUP BY c.callee ORDER BY n DESC, c.callee LIMIT ?2",
+                               AND {FREE_FN_SQL})) \
+                     GROUP BY c.callee ORDER BY n DESC, c.callee LIMIT ?2"
+                    ),
                 )
                 .map_err(store_err)?;
             let rows = stmt
@@ -789,8 +790,10 @@ impl SqliteCodeStore {
         // Free functions: the set a method-syntax edge must not be allowed to reach.
         let mut stmt = conn
             .prepare(
-                "SELECT name FROM functions WHERE instr(qualified_name, ':') = 0 \
-                 AND name NOT IN (SELECT name FROM functions WHERE instr(qualified_name, ':') > 0)",
+                &format!(
+                    "SELECT name FROM functions WHERE {FREE_FN_SQL} \
+                     AND name NOT IN (SELECT name FROM functions WHERE {METHOD_FN_SQL})"
+                ),
             )
             .map_err(store_err)?;
         let free: std::collections::HashSet<String> = stmt
@@ -1004,18 +1007,7 @@ impl SqliteCodeStore {
         }
 
         // ── calls (same soundness rule as `get_callers`) ──
-        let target_is_free_fn: bool = conn
-            .query_row(
-                "SELECT EXISTS( \
-                   SELECT 1 FROM functions WHERE name = ?1 AND instr(qualified_name, ':') = 0 \
-                 ) AND NOT EXISTS( \
-                   SELECT 1 FROM functions WHERE name = ?1 AND instr(qualified_name, ':') > 0 \
-                 )",
-                rusqlite::params![bare],
-                |r| r.get::<_, i64>(0),
-            )
-            .map_err(store_err)?
-            != 0;
+        let target_is_free_fn = name_is_free_fn(&conn, &bare)?;
         let call_sql = if target_is_free_fn {
             "SELECT path, line, caller FROM calls \
              WHERE (callee = ?1 OR resolved_callee = ?1) AND is_method = 0 ORDER BY path, line"
@@ -1194,8 +1186,10 @@ impl SqliteCodeStore {
         // the set a method-syntax edge must NOT be allowed to point at.
         let mut stmt = conn
             .prepare(
-                "SELECT name FROM functions WHERE instr(qualified_name, ':') = 0 \
-                 AND name NOT IN (SELECT name FROM functions WHERE instr(qualified_name, ':') > 0)",
+                &format!(
+                    "SELECT name FROM functions WHERE {FREE_FN_SQL} \
+                     AND name NOT IN (SELECT name FROM functions WHERE {METHOD_FN_SQL})"
+                ),
             )
             .map_err(store_err)?;
         let free: std::collections::HashSet<String> = stmt
@@ -2269,22 +2263,9 @@ impl CodeReadStore for SqliteCodeStore {
         // free function through a value. Without this, a project that happens to
         // define `fn collect` collects every `.collect()` in the repo as a caller.
         // Measured here before the fix: 133 false callers on `join`, 95 on `collect`,
-        // 38 on `walk`. `is_method` is only set where the grammar is unambiguous
-        // (Rust, PHP), so in Python/Go/JS this predicate is simply never true and the
-        // old recall is preserved.
-        let target_is_free_fn: bool = !qualified_query
-            && conn
-                .query_row(
-                    "SELECT EXISTS( \
-                       SELECT 1 FROM functions WHERE name = ?1 AND instr(qualified_name, ':') = 0 \
-                     ) AND NOT EXISTS( \
-                       SELECT 1 FROM functions WHERE name = ?1 AND instr(qualified_name, ':') > 0 \
-                     )",
-                    rusqlite::params![name],
-                    |r| r.get::<_, i64>(0),
-                )
-                .map_err(store_err)?
-                != 0;
+        // 38 on `walk`. "Free" is decided by `name_is_free_fn` (one rule for every
+        // language: a type-qualified `A::m` / `A.m` definition is a method).
+        let target_is_free_fn = !qualified_query && name_is_free_fn(&conn, name)?;
 
         let sql = if qualified_query {
             // Precise: only edges receiver-resolved to this exact qualified target.
@@ -3217,6 +3198,34 @@ fn map_symbol_hit_fn(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodeHit> {
     })
 }
 
+/// ONE definition of "method vs free function", shared by every soundness rule that
+/// keeps a method call (`x.name()`) from being credited to a free `fn name`.
+///
+/// `functions` has no method flag, so the shape of `qualified_name` decides: the
+/// parsers qualify a method with its type, using `::` (Rust/PHP) or `.` (JS/TS/
+/// Python/Go/Java). Checking only `:` (as 0.5.0 did) classified every JS/Python/Go
+/// method as free, and since `mark_receiver_calls` sets `is_method` on `obj.m()`
+/// in those languages, every call to them was then dropped.
+pub(crate) fn qualified_is_method(qualified_name: &str) -> bool {
+    qualified_name.contains(':') || qualified_name.contains('.')
+}
+
+/// SQL form of [`qualified_is_method`] over `functions.qualified_name`.
+const METHOD_FN_SQL: &str = "(instr(qualified_name, ':') > 0 OR instr(qualified_name, '.') > 0)";
+/// SQL form of NOT [`qualified_is_method`].
+const FREE_FN_SQL: &str = "(instr(qualified_name, ':') = 0 AND instr(qualified_name, '.') = 0)";
+
+/// True when the bare `name` is defined ONLY as a free function — then a method-
+/// syntax call can never target it.
+fn name_is_free_fn(conn: &Connection, name: &str) -> Result<bool> {
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM functions WHERE name = ?1 AND {FREE_FN_SQL}) \
+         AND NOT EXISTS(SELECT 1 FROM functions WHERE name = ?1 AND {METHOD_FN_SQL})"
+    );
+    let v: i64 = conn.query_row(&sql, [name], |r| r.get(0)).map_err(store_err)?;
+    Ok(v != 0)
+}
+
 /// The bare last segment of a possibly-qualified name (`Service::run` → `run`,
 /// `Class.method` → `method`). Used to bridge qualified callers to bare callees.
 fn last_name_segment(name: &str) -> String {
@@ -3287,8 +3296,9 @@ fn resolve_callee_guess(
     let recv = receiver.map(str::trim).filter(|r| !r.is_empty())?;
     let sep = qualifier_sep(lang);
     match recv {
-        // Self-referential receivers → the caller's own enclosing type.
-        "self" | "$this" | "this" | "cls" | "static" => {
+        // Self-referential receivers → the caller's own enclosing type. Rust's
+        // `Self::method()` names the impl block's type exactly like `self.method()`.
+        "self" | "Self" | "$this" | "this" | "cls" | "static" => {
             enclosing_type(caller_qual, sep).map(|ty| format!("{ty}{sep}{callee}"))
         }
         // `parent::` → the enclosing class's first declared base (when known here).
@@ -3312,7 +3322,7 @@ fn resolve_callee_guess(
 /// re-resolved on the next index pass (see [`SqliteCodeStore::resolution_outdated`])
 /// — only `calls.confidence`/`is_method`/`resolved_callee` are rewritten, nothing is
 /// re-parsed and nothing is thrown away.
-const RESOLVE_VERSION: u32 = 2;
+const RESOLVE_VERSION: u32 = 3;
 const RESOLVE_VERSION_KEY: &str = "resolve_version";
 
 /// Receivers that are runtime/standard-library globals, never a project module:
@@ -3403,7 +3413,8 @@ fn grade_calls(conn: &Connection, filter: &str, args: &[&dyn rusqlite::types::To
 /// type — is a method call on a value. For Rust, a path call into `std`/`core`/
 /// `alloc` is marked too: `std::mem::take()` is not the project's `take`.
 ///
-/// Idempotent; scoped to one file's calls when `path` is given.
+/// Idempotent and RECOMPUTING (a stale mark is cleared, see below); scoped to one
+/// file's calls when `path` is given.
 fn mark_receiver_calls(conn: &Connection, path: Option<&str>) -> Result<()> {
     // Project path suffixes: file stems and directories, every trailing slice.
     let mut project: HashSet<String> = HashSet::new();
@@ -3463,12 +3474,13 @@ fn mark_receiver_calls(conn: &Connection, path: Option<&str>) -> Result<()> {
         }
     }
     let sql = format!(
-        "SELECT c.id, c.file_id, c.receiver, f.language FROM calls c JOIN files f ON f.id = c.file_id{} \
-         {} c.is_method = 0 AND c.receiver IS NOT NULL AND c.receiver != ''",
+        "SELECT c.id, c.file_id, c.receiver, f.language, c.is_method FROM calls c JOIN files f ON f.id = c.file_id{} \
+         {} c.receiver IS NOT NULL AND c.receiver != ''",
         file_filter,
         if path.is_some() { "AND" } else { "WHERE" },
     );
-    let mut to_mark: Vec<i64> = Vec::new();
+    // (id, new is_method) for every row whose flag must change.
+    let mut to_set: Vec<(i64, bool)> = Vec::new();
     {
         let mut stmt = conn.prepare(&sql).map_err(store_err)?;
         let mut rows = stmt.query(args.as_slice()).map_err(store_err)?;
@@ -3477,6 +3489,7 @@ fn mark_receiver_calls(conn: &Connection, path: Option<&str>) -> Result<()> {
             let file_id: i64 = r.get(1).map_err(store_err)?;
             let receiver: String = r.get(2).map_err(store_err)?;
             let lang: String = r.get(3).map_err(store_err)?;
+            let current = r.get::<_, i64>(4).map_err(store_err)? != 0;
             let root = receiver_root(&receiver);
             if SELF_RECEIVERS.contains(&root) {
                 continue;
@@ -3487,21 +3500,67 @@ fn mark_receiver_calls(conn: &Connection, path: Option<&str>) -> Result<()> {
                 "rust" | "php" => lang == "rust" && matches!(root, "std" | "core" | "alloc"),
                 _ => builtin || !module_names.get(&file_id).is_some_and(|n| n.contains(root)),
             };
-            if foreign {
-                to_mark.push(id);
+            // The flag is RECOMPUTED, not only raised: whether a receiver names a
+            // project module depends on which files are indexed now, so a receiver
+            // marked while its module was missing (or before a rule change) must be
+            // able to drop back to a free call. Only where this pass is the sole
+            // source of the flag — JS/TS/Go set nothing at parse time, and Python's
+            // parse-time flag (receiver root not imported at all) implies `foreign`.
+            // Rust/PHP/Java carry grammar-level flags the parser owns: only raised.
+            let want = match lang.as_str() {
+                "javascript" | "typescript" | "go" | "python" => foreign,
+                _ => current || foreign,
+            };
+            if want != current {
+                to_set.push((id, want));
             }
         }
     }
-    if !to_mark.is_empty() {
-        let mut stmt = conn.prepare("UPDATE calls SET is_method = 1 WHERE id = ?1").map_err(store_err)?;
+    if !to_set.is_empty() {
+        let mut stmt = conn.prepare("UPDATE calls SET is_method = ?2 WHERE id = ?1").map_err(store_err)?;
         conn.execute_batch("SAVEPOINT mark_receivers").map_err(store_err)?;
-        for id in to_mark {
-            if let Err(e) = stmt.execute([id]) {
+        for (id, want) in to_set {
+            if let Err(e) = stmt.execute(rusqlite::params![id, want as i64]) {
                 let _ = conn.execute_batch("ROLLBACK TO mark_receivers; RELEASE mark_receivers");
                 return Err(store_err(e));
             }
         }
         conn.execute_batch("RELEASE mark_receivers").map_err(store_err)?;
+    }
+    Ok(())
+}
+
+/// Re-derive the qualified guess of Rust `Self::m()` calls stored without one.
+///
+/// Before RESOLVE_VERSION 3 `resolve_callee_guess` did not know `Self`, guessed the
+/// literal `Self::m`, and the grading pass nulled it — so every `Self::` call in an
+/// existing index sat at "ambiguous". The guess is file-local (caller's enclosing
+/// type), so it can be rebuilt here without re-parsing. No-op once requalified.
+fn requalify_self_calls(conn: &Connection, filter: &str, args: &[&dyn rusqlite::types::ToSql]) -> Result<()> {
+    let sql = format!(
+        "SELECT id, caller, callee FROM calls \
+         WHERE receiver = 'Self' AND resolved_callee IS NULL \
+           AND file_id IN (SELECT id FROM files WHERE language = 'rust'){filter}"
+    );
+    let mut fix: Vec<(i64, String)> = Vec::new();
+    {
+        let mut stmt = conn.prepare(&sql).map_err(store_err)?;
+        let mut rows = stmt.query(args).map_err(store_err)?;
+        while let Some(r) = rows.next().map_err(store_err)? {
+            let id: i64 = r.get(0).map_err(store_err)?;
+            let caller: String = r.get(1).map_err(store_err)?;
+            let callee: String = r.get(2).map_err(store_err)?;
+            if let Some(g) = resolve_callee_guess(&caller, &callee, Some("Self"), Language::Rust, &[]) {
+                fix.push((id, g));
+            }
+        }
+    }
+    if fix.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare("UPDATE calls SET resolved_callee = ?2 WHERE id = ?1").map_err(store_err)?;
+    for (id, g) in fix {
+        stmt.execute(rusqlite::params![id, g]).map_err(store_err)?;
     }
     Ok(())
 }
@@ -3546,6 +3605,7 @@ impl SqliteCodeStore {
         //    `mark_receiver_calls`: afterwards `is_method = 1` means exactly that, in
         //    every language, and every read query's soundness rule applies to it.
         mark_receiver_calls(&conn, path)?;
+        requalify_self_calls(&conn, filter, args.as_slice())?;
         grade_calls(&conn, filter, args.as_slice())?;
         if path.is_none() {
             conn.execute(
