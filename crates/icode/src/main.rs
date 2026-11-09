@@ -2,6 +2,8 @@
 //! layer; no business logic lives here.
 //!
 //! Commands:
+//!   `icode callers|def|refs|impact|find …` — grep-shaped answers from the code
+//!                            graph (see `grep_cli`); read-only, exit 0/1/2.
 //!   `icode index <path>`   — index the tree under <path>, print counters.
 //!   `icode embed <path>`   — embed any pending chunks (catch-up pass).
 //!   `icode serve [path]`   — serve the MCP protocol over stdio (path defaults to the
@@ -23,6 +25,7 @@ use icode_core::config::EmbedConfig;
 use icode_core::traits::CodeReadStore;
 use icode_engine::SqliteCodeStore;
 
+mod grep_cli;
 mod host;
 mod vault_cli;
 
@@ -30,7 +33,8 @@ mod vault_cli;
 #[command(
     name = "icode",
     version,
-    about = "iCode v2 — local code-graph + memory RAG"
+    about = "iCode — grep that knows the call graph. Paths relative to the repo root, read-only, no daemon.",
+    long_about = None
 )]
 struct Cli {
     #[command(subcommand)]
@@ -39,6 +43,62 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Like grep, but only the real call sites of NAME, each with its calling function.
+    #[command(display_order = 1)]
+    Callers {
+        /// Function/method name (bare `save` or qualified `Model.save`, `Store::get`).
+        name: String,
+        /// Also show call sites in tests (hidden by default, counted at the end).
+        #[arg(long)]
+        tests: bool,
+        /// Show everything: tests too, no line limit.
+        #[arg(long)]
+        all: bool,
+        #[command(flatten)]
+        opts: grep_cli::GrepOpts,
+    },
+    /// Like grep, but only where NAME is defined: the signature and the first body lines.
+    #[command(display_order = 2)]
+    Def {
+        /// Symbol name (bare or qualified).
+        name: String,
+        #[command(flatten)]
+        opts: grep_cli::GrepOpts,
+    },
+    /// Like grep -w, but every use of NAME tagged def/call/import/mention.
+    #[command(display_order = 3)]
+    Refs {
+        /// Symbol name (bare or qualified).
+        name: String,
+        /// Also show uses in tests (hidden by default, counted at the end).
+        #[arg(long)]
+        tests: bool,
+        #[command(flatten)]
+        opts: grep_cli::GrepOpts,
+    },
+    /// Like grep for every symbol of FILE, but only callers outside the files, plus the tests that reach them.
+    #[command(display_order = 4)]
+    Impact {
+        /// Changed files (relative to the cwd or the repo root).
+        #[arg(required = true)]
+        files: Vec<String>,
+        /// Also show call sites in tests.
+        #[arg(long)]
+        tests: bool,
+        /// Show everything: tests, call sites with an unresolved receiver, no line limit.
+        #[arg(long)]
+        all: bool,
+        #[command(flatten)]
+        opts: grep_cli::GrepOpts,
+    },
+    /// Like grep, but over symbol names: `Handler` finds HttpRequestHandler.
+    #[command(display_order = 5)]
+    Find {
+        /// Words or identifier to look for.
+        query: String,
+        #[command(flatten)]
+        opts: grep_cli::GrepOpts,
+    },
     /// Index all `.rs` files under <path> into <path>/.icode/index.db.
     Index {
         /// Project root to index.
@@ -380,7 +440,13 @@ fn main() -> anyhow::Result<()> {
         }
     }
     let cli = Cli::parse();
+    let grep = |q: grep_cli::Query, opts: grep_cli::GrepOpts| -> ! { std::process::exit(grep_cli::run(q, opts)) };
     match cli.command {
+        Command::Callers { name, tests, all, opts } => grep(grep_cli::Query::Callers { name, tests, all }, opts),
+        Command::Def { name, opts } => grep(grep_cli::Query::Def { name }, opts),
+        Command::Refs { name, tests, opts } => grep(grep_cli::Query::Refs { name, tests }, opts),
+        Command::Impact { files, tests, all, opts } => grep(grep_cli::Query::Impact { files, tests, all }, opts),
+        Command::Find { query, opts } => grep(grep_cli::Query::Find { query }, opts),
         Command::Index { path } => run_index(&existing_root(path)?),
         Command::Embed { path } => run_embed(&existing_root(path)?),
         Command::Serve { path } => run_serve(path.map(canonical_root)),
