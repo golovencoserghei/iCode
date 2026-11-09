@@ -1103,7 +1103,16 @@ pub fn render_hint(briefs: &[SymbolBrief]) -> String {
         }
     }
     let names: Vec<String> = briefs.iter().map(|b| clean_name(&b.name)).collect();
-    out.push_str(&format!("more: mcp__icode__symbol op=callers name={}", names.join("|")));
+    // The exact shell command, not an MCP call: agents search from Bash (grep/rg)
+    // almost every time and almost never reach for an MCP tool, so the follow-up
+    // that gets run is the one that can be pasted into the same shell.
+    let cmds: Vec<String> = names.iter().filter(|n| n.as_str() != "?").map(|n| if n.contains('$') { format!("icode callers '{n}'") } else { format!("icode callers {n}") })
+        .collect();
+    if cmds.is_empty() {
+        out.truncate(out.trim_end().len());
+    } else {
+        out.push_str(&format!("run: {}", cmds.join("; ")));
+    }
     if out.chars().count() > HINT_MAX_CHARS {
         out = out.chars().take(HINT_MAX_CHARS - 1).collect();
         out.push('…');
@@ -1464,12 +1473,12 @@ mod tests {
         assert!(h.starts_with("iCode index hint"), "{h}");
         assert!(h.contains("`foo` defined: src/a.rs:10 (fn foo) (+3 more)"), "{h}");
         assert!(h.contains("indexed call edges: 12; e.g. src/b.rs:5 in bar [exact]; src/c.rs:7 in baz [ambiguous]"), "{h}");
-        assert!(h.contains("mcp__icode__symbol op=callers name=foo"));
+        assert!(h.contains("run: icode callers foo"));
         let none = render_hint(&[brief("Composer", 1, 0)]);
         assert!(none.contains("no call edges indexed (JSX/dynamic/callback uses are not tracked)"), "{none}");
         assert!(!none.contains("none in the graph"));
         let two = render_hint(&[brief("foo", 1, 3), brief("qux", 1, 0)]);
-        assert!(two.contains("`qux` defined") && two.contains("name=foo|qux"), "{two}");
+        assert!(two.contains("`qux` defined") && two.contains("run: icode callers foo; icode callers qux"), "{two}");
         assert_eq!(confidence_label(0.7), "inferred");
         assert_eq!(confidence_label(0.6), "inferred");
         assert_eq!(confidence_label(0.3), "ambiguous");

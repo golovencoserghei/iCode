@@ -91,7 +91,7 @@ fn grep_for_a_symbol_gets_the_graph_answer() {
     assert!(ctx.contains("defined: src/billing.py:1"), "{ctx}");
     assert!(ctx.contains("indexed call edges: 2"), "{ctx}");
     assert!(ctx.contains("src/api.py:4 in checkout"), "{ctx}");
-    assert!(ctx.contains("op=callers name=compute_invoice_total"), "{ctx}");
+    assert!(ctx.ends_with("run: icode callers compute_invoice_total"), "{ctx}");
 
     // Same symbol again in the session → silence.
     let (again, _, _) = pre_tool(td.path(), &grep_payload("s1", &proj, "compute_invoice_total("), None);
