@@ -287,15 +287,33 @@ enum HookAction {
     /// count, top callers — as `additionalContext`. Never blocks the call. Silent
     /// when there is no index, no definition, no clear identifier, or the
     /// per-session cap (`ICODE_HOOK_HINT_CAP`, default 8) is spent. Always exits 0.
+    ///
+    /// With `--strict` (or `ICODE_HOOK_STRICT=1`; `ICODE_HOOK_STRICT=0` turns it
+    /// off even with the flag) a code search — Grep, Glob, or a Bash
+    /// grep/rg/ag/ack/find/fd/git grep — in an indexed project is DENIED until the
+    /// session has called an iCode MCP tool in the last
+    /// `ICODE_HOOK_STRICT_WINDOW_MIN` minutes (default 30); the denial names the
+    /// iCode call to make. Three denials in a row without an iCode call let
+    /// searches through again. Needs `hook mark-used` on PostToolUse.
     PreTool {
         /// Working directory used when the payload carries no `cwd`.
         #[arg(long)]
         cwd: Option<PathBuf>,
+        /// Strict graph-first mode (see above).
+        #[arg(long)]
+        strict: bool,
     },
+    /// PostToolUse hook for `mcp__icode__.*`: record that this session used iCode,
+    /// which reopens grep in strict mode. Silent; always exits 0.
+    MarkUsed,
     /// Print a ready-to-paste `~/.claude/settings.json` hooks snippet wiring the
     /// SessionStart / PreCompact / Stop events to `icode hook …`, plus where to
-    /// put it.
-    Config,
+    /// put it. `--strict` wires the pre-tool hook in strict mode.
+    Config {
+        /// Emit the strict graph-first variant.
+        #[arg(long)]
+        strict: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -435,12 +453,16 @@ fn main() -> anyhow::Result<()> {
                 run_hook_post_tool(project.as_deref(), cwd.as_deref());
                 Ok(())
             }
-            HookAction::PreTool { cwd } => {
-                run_hook_pre_tool(cwd.as_deref());
+            HookAction::PreTool { cwd, strict } => {
+                run_hook_pre_tool(cwd.as_deref(), strict);
                 Ok(())
             }
-            HookAction::Config => {
-                run_hook_config();
+            HookAction::MarkUsed => {
+                run_hook_mark_used();
+                Ok(())
+            }
+            HookAction::Config { strict } => {
+                run_hook_config(strict);
                 Ok(())
             }
         },
@@ -803,7 +825,7 @@ fn try_hook_post_tool(project: Option<&str>, cwd: Option<&std::path::Path>) -> O
 /// PreToolUse hook: a graph answer for a symbol grep. Fail-open in every sense:
 /// any error, panic or doubt prints nothing and exits 0, and stderr stays empty
 /// (the panic hook is silenced) — a hint is optional, the grep is not.
-fn run_hook_pre_tool(cwd: Option<&std::path::Path>) {
+fn run_hook_pre_tool(cwd: Option<&std::path::Path>, strict_flag: bool) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static PRINTING: AtomicBool = AtomicBool::new(false);
     std::panic::set_hook(Box::new(|_| {}));
@@ -811,8 +833,12 @@ fn run_hook_pre_tool(cwd: Option<&std::path::Path>) {
     // page cache on a big index (measured: ~140 ms on 150k call edges on an
     // external disk) is the realistic overrun; past the budget the process just
     // leaves, silently — unless it is already printing, so the JSON is never cut.
-    std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_millis(PRE_TOOL_BUDGET_MS));
+    // Strict mode gets a longer leash: a denial costs the agent a turn anyway, and
+    // a budget overrun there silently ALLOWS the search (fail-open).
+    let strict = icode_engine::strict_enabled(strict_flag);
+    let budget = if strict { PRE_TOOL_STRICT_BUDGET_MS } else { PRE_TOOL_BUDGET_MS };
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(budget));
         if !PRINTING.swap(true, Ordering::SeqCst) {
             std::process::exit(0);
         }
@@ -821,7 +847,7 @@ fn run_hook_pre_tool(cwd: Option<&std::path::Path>) {
         use std::io::Read;
         let mut raw = String::new();
         std::io::stdin().take(1 << 20).read_to_string(&mut raw).ok()?;
-        pre_tool_hint(&raw, cwd, &hook_state_dir())
+        pre_tool_decide(&raw, cwd, &hook_state_dir(), strict, icode_engine::unix_now())
     });
     if let Ok(Some(json)) = out {
         if !PRINTING.swap(true, Ordering::SeqCst) {
@@ -832,6 +858,31 @@ fn run_hook_pre_tool(cwd: Option<&std::path::Path>) {
 
 /// Wall-clock budget of `icode hook pre-tool`, in milliseconds.
 const PRE_TOOL_BUDGET_MS: u64 = 140;
+/// Wall-clock budget of `icode hook pre-tool --strict`, in milliseconds.
+const PRE_TOOL_STRICT_BUDGET_MS: u64 = 500;
+
+/// PostToolUse hook (matcher `mcp__icode__.*`): note that this session just used
+/// iCode, so strict mode lets grep through again. Prints nothing, never fails.
+fn run_hook_mark_used() {
+    std::panic::set_hook(Box::new(|_| {}));
+    let _ = std::panic::catch_unwind(|| {
+        use std::io::Read;
+        let mut raw = String::new();
+        std::io::stdin().take(32 << 20).read_to_string(&mut raw).ok()?;
+        mark_used(&raw, &hook_state_dir(), icode_engine::unix_now())
+    });
+}
+
+/// The mark-used decision: only an iCode MCP tool counts (a hook wired without
+/// the matcher must not open grep on every Read).
+fn mark_used(raw: &str, state_dir: &std::path::Path, now: u64) -> Option<()> {
+    let input = icode_engine::parse_pre_tool_input(raw)?;
+    let t = input.tool_name.as_str();
+    if !(t.starts_with("mcp__") && t.contains("icode")) {
+        return None;
+    }
+    icode_engine::StrictLedger::open(state_dir, &input.session_id)?.mark_used(now).ok()
+}
 
 /// `--<name> VALUE` / `--<name>=VALUE` from a hook's arguments; anything else
 /// (unknown flags, stray words) is ignored. An empty value counts as absent.
@@ -858,9 +909,10 @@ fn run_hook_lenient(event: &str, args: &[std::ffi::OsString]) {
     let project = hook_flag(args, "project").map(|p| p.to_string_lossy().into_owned());
     let cwd = hook_flag(args, "cwd").map(PathBuf::from);
     let (project, cwd) = (project.as_deref(), cwd.as_deref());
+    let strict = args.iter().any(|a| a == "--strict");
     if event == "pre-tool" {
         // Has its own panic silencing and time budget.
-        run_hook_pre_tool(cwd);
+        run_hook_pre_tool(cwd, strict);
         return;
     }
     std::panic::set_hook(Box::new(|_| {}));
@@ -869,7 +921,8 @@ fn run_hook_lenient(event: &str, args: &[std::ffi::OsString]) {
         "precompact" => run_hook_precompact(project, cwd),
         "stop" => run_hook_stop(project, cwd),
         "post-tool" => run_hook_post_tool(project, cwd),
-        "config" => run_hook_config(),
+        "mark-used" => run_hook_mark_used(),
+        "config" => run_hook_config(strict),
         _ => {}
     });
 }
@@ -901,36 +954,87 @@ fn index_root_for(target: &std::path::Path) -> Option<PathBuf> {
     }
 }
 
-/// The whole decision, stdin JSON in → hook JSON out (or `None` = silence).
-fn pre_tool_hint(raw: &str, cwd: Option<&std::path::Path>, state_dir: &std::path::Path) -> Option<String> {
-    let cap = icode_engine::hint_cap();
-    if cap == 0 {
-        return None;
-    }
-    let input = icode_engine::parse_pre_tool_input(raw)?;
-    let calls = input.search_calls();
-    if calls.is_empty() {
-        return None;
-    }
-    let mut ledger = icode_engine::HintLedger::open(state_dir, &input.session_id)?;
-    if ledger.count() >= cap {
-        return None;
-    }
-
-    // The shell cwd: the payload's, then --cwd, then ours.
-    let base = input
+/// The shell cwd of a hook payload: the payload's, then `--cwd`, then ours.
+fn pre_tool_base(input: &icode_engine::PreToolInput, cwd: Option<&std::path::Path>) -> Option<PathBuf> {
+    input
         .cwd
         .as_deref()
         .filter(|c| !c.is_empty())
         .map(PathBuf::from)
         .or_else(|| cwd.map(std::path::Path::to_path_buf))
-        .or_else(|| std::env::current_dir().ok())?;
+        .or_else(|| std::env::current_dir().ok())
+}
 
-    // One hint per tool call, for ONE indexed tree: the tree of the first search
-    // that names a symbol. Up to three symbols, each never hinted before.
+/// The whole decision, stdin JSON in → hook JSON out (`None` = silence = allow).
+///
+/// Strict mode first (deny / allow-with-warning / pass), then the soft hint.
+fn pre_tool_decide(
+    raw: &str,
+    cwd: Option<&std::path::Path>,
+    state_dir: &std::path::Path,
+    strict: bool,
+    now: u64,
+) -> Option<String> {
+    let input = icode_engine::parse_pre_tool_input(raw)?;
+    let base = pre_tool_base(&input, cwd)?;
+    if strict {
+        if let Some(search) = input.code_search() {
+            match strict_gate(&input, &base, state_dir, now) {
+                Some(icode_engine::StrictVerdict::Deny) => {
+                    let hint = graph_briefs(&input.search_calls(), &base, |_| false)
+                        .map(|b| icode_engine::render_hint(&b));
+                    let reason = icode_engine::render_deny_reason(&search, hint.as_deref());
+                    return Some(hook_deny_json(&reason));
+                }
+                Some(icode_engine::StrictVerdict::AllowOverLimit) => {
+                    let mut text = icode_engine::render_over_limit_warning();
+                    if let Some(h) = pre_tool_hint_text(&input, &base, state_dir) {
+                        text.push('\n');
+                        text.push_str(&h);
+                    }
+                    return Some(hook_output_json("PreToolUse", &text));
+                }
+                Some(icode_engine::StrictVerdict::Allow) | None => {}
+            }
+        }
+    }
+    pre_tool_hint_text(&input, &base, state_dir).map(|t| hook_output_json("PreToolUse", &t))
+}
+
+/// Strict gate for a search call. `None` = no opinion (no session, no index,
+/// state I/O failed) — the caller allows: strict mode fails OPEN.
+fn strict_gate(
+    input: &icode_engine::PreToolInput,
+    base: &std::path::Path,
+    state_dir: &std::path::Path,
+    now: u64,
+) -> Option<icode_engine::StrictVerdict> {
+    // Only a search inside an indexed project is gated: grepping logs, /etc or a
+    // dependency's sources has no graph to go to instead. A stray index in a
+    // container dir (`/tmp`, `$HOME`, `~/.cache`) does not make everything under
+    // it a project.
+    let targets = icode_engine::resolve_search_targets(base, &input.search_paths());
+    let indexed = targets
+        .iter()
+        .any(|t| index_root_for(t).is_some_and(|r| unindexable_root(&r).is_none() && !is_throwaway_dir(&r)));
+    if !indexed {
+        return None;
+    }
+    let ledger = icode_engine::StrictLedger::open(state_dir, &input.session_id)?;
+    ledger.decide(now, icode_engine::strict_window_secs()).ok()
+}
+
+/// Graph briefs (≤ 3) for the symbols `calls` name, all in ONE indexed tree —
+/// the tree of the first search that names a symbol. `skip` drops symbols (the
+/// soft hint skips the ones already hinted this session). `None` = nothing to say.
+fn graph_briefs(
+    calls: &[icode_engine::SearchCall],
+    base: &std::path::Path,
+    skip: impl Fn(&str) -> bool,
+) -> Option<Vec<icode_engine::SymbolBrief>> {
     let mut root: Option<PathBuf> = None;
     let mut wanted: Vec<(String, icode_engine::SearchScope)> = Vec::new();
-    for call in &calls {
+    for call in calls {
         let symbols = icode_engine::symbols_from_pattern(&call.pattern, call.fixed, call.extended);
         if symbols.is_empty() {
             continue;
@@ -939,7 +1043,7 @@ fn pre_tool_hint(raw: &str, cwd: Option<&std::path::Path>, state_dir: &std::path
         // on disk (`..` and symlinks included) — never textually.
         let dir = match &call.dir {
             Some(d) => base.join(d),
-            None => base.clone(),
+            None => base.to_path_buf(),
         };
         let raw_targets: Vec<PathBuf> =
             if call.paths.is_empty() { vec![dir.clone()] } else { call.paths.iter().map(|p| dir.join(p)).collect() };
@@ -956,7 +1060,7 @@ fn pre_tool_hint(raw: &str, cwd: Option<&std::path::Path>, state_dir: &std::path
         }
         let scope = icode_engine::SearchScope { targets, globs: call.globs.clone(), types: call.types.clone() };
         for sym in symbols {
-            if !wanted.iter().any(|(w, _)| *w == sym) && !ledger.contains(&sym) {
+            if !wanted.iter().any(|(w, _)| *w == sym) && !skip(&sym) {
                 wanted.push((sym, scope.clone()));
             }
         }
@@ -973,9 +1077,29 @@ fn pre_tool_hint(raw: &str, cwd: Option<&std::path::Path>, state_dir: &std::path
         .filter_map(|(s, scope)| icode_engine::symbol_brief(&store, s, &root, scope))
         .take(3)
         .collect();
-    if briefs.is_empty() {
+    (!briefs.is_empty()).then_some(briefs)
+}
+
+/// The soft hint text for a search call, claimed in the session ledger (cap and
+/// no-repeat), or `None`.
+fn pre_tool_hint_text(
+    input: &icode_engine::PreToolInput,
+    base: &std::path::Path,
+    state_dir: &std::path::Path,
+) -> Option<String> {
+    let cap = icode_engine::hint_cap();
+    if cap == 0 {
         return None;
     }
+    let calls = input.search_calls();
+    if calls.is_empty() {
+        return None;
+    }
+    let mut ledger = icode_engine::HintLedger::open(state_dir, &input.session_id)?;
+    if ledger.count() >= cap {
+        return None;
+    }
+    let briefs = graph_briefs(&calls, base, |s| ledger.contains(s))?;
 
     // Claim under the session lock before printing: a cap we cannot record is a
     // cap we cannot keep, and a parallel hook may have taken these symbols.
@@ -985,7 +1109,7 @@ fn pre_tool_hint(raw: &str, cwd: Option<&std::path::Path>, state_dir: &std::path
     if briefs.is_empty() {
         return None;
     }
-    Some(hook_output_json("PreToolUse", &icode_engine::render_hint(&briefs)))
+    Some(icode_engine::render_hint(&briefs))
 }
 
 fn run_stats(path: &std::path::Path) -> anyhow::Result<()> {
@@ -2953,6 +3077,15 @@ fn json_escape_str(s: &str) -> String {
     out
 }
 
+/// A PreToolUse denial: Claude Code refuses the tool call and hands `reason` to
+/// the model as the tool's result.
+fn hook_deny_json(reason: &str) -> String {
+    format!(
+        "{{\"hookSpecificOutput\":{{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"{}\"}}}}",
+        json_escape_str(reason),
+    )
+}
+
 /// Render the `hookSpecificOutput` envelope Claude Code reads. `event` is the
 /// `hookEventName` (e.g. "SessionStart" / "PreCompact"); `context` is the text to
 /// inject (already plain text — escaped here). Built by hand (no serde_json dep in
@@ -3261,7 +3394,7 @@ fn try_hook_stop(project: Option<&str>, cwd: Option<&std::path::Path>) -> Option
 /// snippet wiring SessionStart / PreCompact to `icode hook …`, plus where to put
 /// it. The JSON is valid on its own (pipe-friendly); the guidance goes to stderr
 /// so `icode hook config > snippet.json` stays clean.
-fn run_hook_config() {
+fn run_hook_config(strict: bool) {
     eprintln!("# Add the `hooks` block below to ~/.claude/settings.json (merge into an");
     eprintln!("# existing \"hooks\" object if you already have one). Claude Code will then");
     eprintln!("# run `icode hook …` on SessionStart / PreCompact / Stop / PreToolUse / PostToolUse to");
@@ -3269,15 +3402,20 @@ fn run_hook_config() {
     eprintln!("# summary when the agent forgets `session_end`, and file every test/build");
     eprintln!("# run in the verification ledger; a grep for one symbol gets the code-graph");
     eprintln!("# answer (definitions, callers) up front. (stdout below is the JSON snippet.)");
+    if strict {
+        eprintln!("# STRICT mode: Grep/Glob/grep-like Bash in an indexed project are refused until");
+        eprintln!("# the session calls an mcp__icode__* tool (needs the iCode MCP server wired).");
+        eprintln!("# ICODE_HOOK_STRICT=0 turns it off without editing this file.");
+    }
     eprintln!();
-    println!("{}", hook_settings_json());
+    println!("{}", hook_settings_json(strict));
 }
 
 /// The `~/.claude/settings.json` hooks snippet. Hand-built but valid JSON: the
 /// SessionStart and PreCompact events each run this binary's hook subcommand,
 /// passing the live `--cwd` via Claude Code's `$CLAUDE_PROJECT_DIR` so the project
 /// is resolved from the working directory.
-fn hook_settings_json() -> String {
+fn hook_settings_json(strict: bool) -> String {
     let exe = json_escape(&icode_exe_path());
     // `$CLAUDE_PROJECT_DIR` is expanded by Claude Code's shell when it runs the
     // hook, so the project is the live working directory's basename.
@@ -3290,11 +3428,15 @@ fn hook_settings_json() -> String {
     let cmd_precompact = format!("{exe} hook precompact --cwd \\\"$CLAUDE_PROJECT_DIR\\\" {tail}");
     let cmd_stop = format!("{exe} hook stop --cwd \\\"$CLAUDE_PROJECT_DIR\\\" {tail}");
     let cmd_post = format!("{exe} hook post-tool --cwd \\\"$CLAUDE_PROJECT_DIR\\\" {tail}");
-    let cmd_pre = format!("{exe} hook pre-tool --cwd \\\"$CLAUDE_PROJECT_DIR\\\" {tail}");
+    let strict_flag = if strict { " --strict" } else { "" };
+    let cmd_pre = format!("{exe} hook pre-tool{strict_flag} --cwd \\\"$CLAUDE_PROJECT_DIR\\\" {tail}");
+    let cmd_mark = format!("{exe} hook mark-used {tail}");
+    let pre_matcher = if strict { "Grep|Glob|Bash" } else { "Grep|Bash" };
     // PostToolUse is matched to Bash only: the ledger cares about commands that
-    // ran, and firing on every file read would be pure overhead.
+    // ran, and firing on every file read would be pure overhead. The second
+    // PostToolUse entry notes iCode MCP calls (what reopens grep in strict mode).
     format!(
-        "{{\n  \"hooks\": {{\n    \"SessionStart\": [\n      {{\n        \"hooks\": [\n          {{ \"type\": \"command\", \"command\": \"{cmd_session}\" }}\n        ]\n      }}\n    ],\n    \"PreCompact\": [\n      {{\n        \"hooks\": [\n          {{ \"type\": \"command\", \"command\": \"{cmd_precompact}\" }}\n        ]\n      }}\n    ],\n    \"Stop\": [\n      {{\n        \"hooks\": [\n          {{ \"type\": \"command\", \"command\": \"{cmd_stop}\" }}\n        ]\n      }}\n    ],\n    \"PreToolUse\": [\n      {{\n        \"matcher\": \"Grep|Bash\",\n        \"hooks\": [\n          {{ \"type\": \"command\", \"command\": \"{cmd_pre}\" }}\n        ]\n      }}\n    ],\n    \"PostToolUse\": [\n      {{\n        \"matcher\": \"Bash\",\n        \"hooks\": [\n          {{ \"type\": \"command\", \"command\": \"{cmd_post}\" }}\n        ]\n      }}\n    ]\n  }}\n}}"
+        "{{\n  \"hooks\": {{\n    \"SessionStart\": [\n      {{\n        \"hooks\": [\n          {{ \"type\": \"command\", \"command\": \"{cmd_session}\" }}\n        ]\n      }}\n    ],\n    \"PreCompact\": [\n      {{\n        \"hooks\": [\n          {{ \"type\": \"command\", \"command\": \"{cmd_precompact}\" }}\n        ]\n      }}\n    ],\n    \"Stop\": [\n      {{\n        \"hooks\": [\n          {{ \"type\": \"command\", \"command\": \"{cmd_stop}\" }}\n        ]\n      }}\n    ],\n    \"PreToolUse\": [\n      {{\n        \"matcher\": \"{pre_matcher}\",\n        \"hooks\": [\n          {{ \"type\": \"command\", \"command\": \"{cmd_pre}\" }}\n        ]\n      }}\n    ],\n    \"PostToolUse\": [\n      {{\n        \"matcher\": \"Bash\",\n        \"hooks\": [\n          {{ \"type\": \"command\", \"command\": \"{cmd_post}\" }}\n        ]\n      }},\n      {{\n        \"matcher\": \"mcp__icode__.*\",\n        \"hooks\": [\n          {{ \"type\": \"command\", \"command\": \"{cmd_mark}\" }}\n        ]\n      }}\n    ]\n  }}\n}}"
     )
 }
 
