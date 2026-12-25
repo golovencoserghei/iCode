@@ -2,6 +2,8 @@
 //! layer; no business logic lives here.
 //!
 //! Commands:
+//!   `icode callers|def|refs|impact|find …` — grep-shaped answers from the code
+//!                            graph (see `grep_cli`); read-only, exit 0/1/2.
 //!   `icode index <path>`   — index the tree under <path>, print counters.
 //!   `icode embed <path>`   — embed any pending chunks (catch-up pass).
 //!   `icode serve [path]`   — serve the MCP protocol over stdio (path defaults to the
@@ -23,6 +25,7 @@ use icode_core::config::EmbedConfig;
 use icode_core::traits::CodeReadStore;
 use icode_engine::SqliteCodeStore;
 
+mod grep_cli;
 mod host;
 mod vault_cli;
 
@@ -30,7 +33,8 @@ mod vault_cli;
 #[command(
     name = "icode",
     version,
-    about = "iCode v2 — local code-graph + memory RAG"
+    about = "iCode — grep that knows the call graph. Paths relative to the repo root, read-only, no daemon.",
+    long_about = None
 )]
 struct Cli {
     #[command(subcommand)]
@@ -39,6 +43,62 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Like grep, but only the real call sites of NAME, each with its calling function.
+    #[command(display_order = 1)]
+    Callers {
+        /// Function/method name (bare `save` or qualified `Model.save`, `Store::get`).
+        name: String,
+        /// Also show call sites in tests (hidden by default, counted at the end).
+        #[arg(long)]
+        tests: bool,
+        /// Show everything: tests too, no line limit.
+        #[arg(long)]
+        all: bool,
+        #[command(flatten)]
+        opts: grep_cli::GrepOpts,
+    },
+    /// Like grep, but only where NAME is defined: the signature and the first body lines.
+    #[command(display_order = 2)]
+    Def {
+        /// Symbol name (bare or qualified).
+        name: String,
+        #[command(flatten)]
+        opts: grep_cli::GrepOpts,
+    },
+    /// Like grep -w, but every use of NAME tagged def/call/import/mention.
+    #[command(display_order = 3)]
+    Refs {
+        /// Symbol name (bare or qualified).
+        name: String,
+        /// Also show uses in tests (hidden by default, counted at the end).
+        #[arg(long)]
+        tests: bool,
+        #[command(flatten)]
+        opts: grep_cli::GrepOpts,
+    },
+    /// Like grep for every symbol of FILE, but only callers outside the files, plus the tests that reach them.
+    #[command(display_order = 4)]
+    Impact {
+        /// Changed files (relative to the cwd or the repo root).
+        #[arg(required = true)]
+        files: Vec<String>,
+        /// Also show call sites in tests.
+        #[arg(long)]
+        tests: bool,
+        /// Show everything: tests, call sites with an unresolved receiver, no line limit.
+        #[arg(long)]
+        all: bool,
+        #[command(flatten)]
+        opts: grep_cli::GrepOpts,
+    },
+    /// Like grep, but over symbol names: `Handler` finds HttpRequestHandler.
+    #[command(display_order = 5)]
+    Find {
+        /// Words or identifier to look for.
+        query: String,
+        #[command(flatten)]
+        opts: grep_cli::GrepOpts,
+    },
     /// Index all `.rs` files under <path> into <path>/.icode/index.db.
     Index {
         /// Project root to index.
@@ -102,6 +162,24 @@ enum Command {
         /// Actually rename. Without it, only report what would change.
         #[arg(long)]
         apply: bool,
+    },
+    /// Bind a working tree to a memory bucket. A tree only gets the memory of the
+    /// bucket it declares (its directory name or `.icode-project` marker) when it
+    /// is bound to it; the first tree that meets a bucket is bound automatically,
+    /// any other one gets its own `<name>@<hash>` bucket until you bind it here.
+    Bind {
+        /// The bucket (see `memory(op="projects")`).
+        project: String,
+        /// The working tree (default: the current directory). A linked worktree
+        /// binds its main checkout.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// List the trees bound to <project> instead of binding.
+        #[arg(long)]
+        list: bool,
+        /// Remove the binding instead of adding it.
+        #[arg(long)]
+        remove: bool,
     },
     /// Verification ledger: what has actually been PROVEN about a tree.
     Verify {
@@ -269,15 +347,33 @@ enum HookAction {
     /// count, top callers — as `additionalContext`. Never blocks the call. Silent
     /// when there is no index, no definition, no clear identifier, or the
     /// per-session cap (`ICODE_HOOK_HINT_CAP`, default 8) is spent. Always exits 0.
+    ///
+    /// With `--strict` (or `ICODE_HOOK_STRICT=1`; `ICODE_HOOK_STRICT=0` turns it
+    /// off even with the flag) a code search — Grep, Glob, or a Bash
+    /// grep/rg/ag/ack/find/fd/git grep — in an indexed project is DENIED until the
+    /// session has called an iCode MCP tool in the last
+    /// `ICODE_HOOK_STRICT_WINDOW_MIN` minutes (default 30); the denial names the
+    /// iCode call to make. Three denials in a row without an iCode call let
+    /// searches through again. Needs `hook mark-used` on PostToolUse.
     PreTool {
         /// Working directory used when the payload carries no `cwd`.
         #[arg(long)]
         cwd: Option<PathBuf>,
+        /// Strict graph-first mode (see above).
+        #[arg(long)]
+        strict: bool,
     },
+    /// PostToolUse hook for `mcp__icode__.*`: record that this session used iCode,
+    /// which reopens grep in strict mode. Silent; always exits 0.
+    MarkUsed,
     /// Print a ready-to-paste `~/.claude/settings.json` hooks snippet wiring the
     /// SessionStart / PreCompact / Stop events to `icode hook …`, plus where to
-    /// put it.
-    Config,
+    /// put it. `--strict` wires the pre-tool hook in strict mode.
+    Config {
+        /// Emit the strict graph-first variant.
+        #[arg(long)]
+        strict: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -349,19 +445,26 @@ fn main() -> anyhow::Result<()> {
         host::run();
         return Ok(());
     }
-    // `icode hook pre-tool` bypasses clap too: it runs before EVERY Grep/Bash call,
-    // and Claude Code treats exit 2 (clap's usage-error code) as "block the tool".
-    // A stray or future flag must never cost the agent its grep, so its arguments
-    // are read leniently and it always exits 0.
+    // `icode hook <event>` bypasses clap too. Claude Code runs these on every
+    // session event and reads the exit code: 2 (clap's usage-error code) BLOCKS a
+    // PreToolUse call, and for Stop it means "do not stop" — the agent is sent
+    // back to work, forever, on every turn. A stray or future flag must never do
+    // that, so every hook reads its arguments leniently and always exits 0.
     {
         let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-        if args.len() >= 3 && args[1] == "hook" && args[2] == "pre-tool" {
-            run_hook_pre_tool(pre_tool_cwd_arg(&args[3..]).as_deref());
+        if args.len() >= 3 && args[1] == "hook" && !args[2].to_string_lossy().starts_with('-') {
+            run_hook_lenient(&args[2].to_string_lossy(), &args[3..]);
             std::process::exit(0);
         }
     }
     let cli = Cli::parse();
+    let grep = |q: grep_cli::Query, opts: grep_cli::GrepOpts| -> ! { std::process::exit(grep_cli::run(q, opts)) };
     match cli.command {
+        Command::Callers { name, tests, all, opts } => grep(grep_cli::Query::Callers { name, tests, all }, opts),
+        Command::Def { name, opts } => grep(grep_cli::Query::Def { name }, opts),
+        Command::Refs { name, tests, opts } => grep(grep_cli::Query::Refs { name, tests }, opts),
+        Command::Impact { files, tests, all, opts } => grep(grep_cli::Query::Impact { files, tests, all }, opts),
+        Command::Find { query, opts } => grep(grep_cli::Query::Find { query }, opts),
         Command::Index { path } => run_index(&existing_root(path)?),
         Command::Embed { path } => run_embed(&existing_root(path)?),
         Command::Serve { path } => run_serve(path.map(canonical_root)),
@@ -390,6 +493,7 @@ fn main() -> anyhow::Result<()> {
             merge,
             apply,
         } => run_rename_project(&old, &new, path, merge, apply),
+        Command::Bind { project, path, list, remove } => run_bind(&project, path, list, remove),
         Command::Verify { action } => run_verify(action),
         Command::Vault { file, action } => vault_cli::run(file, action),
         Command::Setup { project_path } => run_setup(project_path.as_deref()),
@@ -415,12 +519,16 @@ fn main() -> anyhow::Result<()> {
                 run_hook_post_tool(project.as_deref(), cwd.as_deref());
                 Ok(())
             }
-            HookAction::PreTool { cwd } => {
-                run_hook_pre_tool(cwd.as_deref());
+            HookAction::PreTool { cwd, strict } => {
+                run_hook_pre_tool(cwd.as_deref(), strict);
                 Ok(())
             }
-            HookAction::Config => {
-                run_hook_config();
+            HookAction::MarkUsed => {
+                run_hook_mark_used();
+                Ok(())
+            }
+            HookAction::Config { strict } => {
+                run_hook_config(strict);
                 Ok(())
             }
         },
@@ -528,6 +636,15 @@ fn run_rename_project(
     }
     let log = icode_engine::VerifyLog::open_default().map_err(|e| anyhow::anyhow!(e.to_string()))?;
     if apply {
+        // The trees bound to the old name are the new name's trees; the renamed
+        // directory, when given, is bound to the new name explicitly.
+        let moved = store.rename_root_bindings(old, new).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        if let Some(r) = &root {
+            store
+                .bind_root(new, &binding_root(r).to_string_lossy())
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        }
+        println!("  tree bindings moved: {moved}{}", if root.is_some() { " (+ --path bound)" } else { "" });
         let runs = log.rename_project(old, new).map_err(|e| anyhow::anyhow!(e.to_string()))?;
         println!("  verification runs moved: {runs}");
         println!("\ndone. If the directory moved, refresh its code index (paths are absolute):");
@@ -538,6 +655,62 @@ fn run_rename_project(
         println!("and re-open your MCP/session with project=\"{new}\".");
     } else {
         println!("\nreport only — re-run with --apply to rename");
+    }
+    Ok(())
+}
+
+/// The root a binding is keyed on for `dir`: its bucket root (the MAIN checkout
+/// of a linked worktree), canonical.
+fn binding_root(dir: &std::path::Path) -> PathBuf {
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let root = repo_bucket(&dir).map(|b| b.root).unwrap_or(dir);
+    std::fs::canonicalize(&root).unwrap_or(root)
+}
+
+/// `icode bind <project> [--path P] [--list | --remove]`.
+fn run_bind(project: &str, path: Option<PathBuf>, list: bool, remove: bool) -> anyhow::Result<()> {
+    let project = icode_engine::normalize_bucket_name(project).map_err(|m| anyhow::anyhow!(m))?;
+    let store = icode_engine::SqliteMemoryStore::open_readonly(&central_db_path())
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    if list {
+        let roots = store.root_bindings(&project).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        if roots.is_empty() {
+            println!("{project}: no trees bound yet (the first session in a tree declaring it binds that tree)");
+        }
+        for r in roots {
+            println!("{project}\t{r}");
+        }
+        return Ok(());
+    }
+    let dir = match path {
+        Some(p) => existing_root(p)?,
+        None => std::env::current_dir()?,
+    };
+    let root = binding_root(&dir);
+    let root_s = root.to_string_lossy();
+    if remove {
+        let gone = store.unbind_root(&project, &root_s).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        println!("{project} ✕ {root_s}: {}", if gone { "unbound" } else { "was not bound" });
+        return Ok(());
+    }
+    let declared = declared_bucket(None, Some(&dir)).declared;
+    if declared != project {
+        eprintln!(
+            "warning: {root_s} declares the bucket {declared:?}, not {project:?} — sessions there will keep using \
+             {declared:?}; add a .icode-project marker naming {project:?} if it should share this bucket"
+        );
+    }
+    let new = store.bind_root(&project, &root_s).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    println!("{project} ← {root_s}: {}", if new { "bound" } else { "already bound" });
+    let isolated = icode_engine::foreign_bucket_name(&project, &root_s);
+    let left = icode_core::traits::ReadableMemoryStore::list(&store, &isolated, None, 1, true).map(|v| v.len()).unwrap_or(0);
+    if left > 0 {
+        println!(
+            "  memories saved while it was isolated are under {isolated:?}; to fold them in:\n  \
+             icode rename-project {} {} --merge --apply",
+            shell_word(&isolated),
+            shell_word(&project)
+        );
     }
     Ok(())
 }
@@ -696,10 +869,9 @@ fn try_hook_post_tool(project: Option<&str>, cwd: Option<&std::path::Path>) -> O
         .or_else(|| input.cwd.as_ref().map(PathBuf::from))
         .or_else(|| std::env::current_dir().ok())?;
     let root = find_repo_top(&root).unwrap_or(root);
-    let project = match project {
-        Some(p) if !p.trim().is_empty() => p.trim().to_string(),
-        _ => verify_project(&root),
-    };
+    let project = project
+        .and_then(|p| icode_engine::normalize_bucket_name(p).ok())
+        .unwrap_or_else(|| verify_project(&root));
 
     let log = icode_engine::VerifyLog::open_default().ok()?;
     log.record(&icode_engine::NewRun {
@@ -719,7 +891,7 @@ fn try_hook_post_tool(project: Option<&str>, cwd: Option<&std::path::Path>) -> O
 /// PreToolUse hook: a graph answer for a symbol grep. Fail-open in every sense:
 /// any error, panic or doubt prints nothing and exits 0, and stderr stays empty
 /// (the panic hook is silenced) — a hint is optional, the grep is not.
-fn run_hook_pre_tool(cwd: Option<&std::path::Path>) {
+fn run_hook_pre_tool(cwd: Option<&std::path::Path>, strict_flag: bool) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static PRINTING: AtomicBool = AtomicBool::new(false);
     std::panic::set_hook(Box::new(|_| {}));
@@ -727,8 +899,12 @@ fn run_hook_pre_tool(cwd: Option<&std::path::Path>) {
     // page cache on a big index (measured: ~140 ms on 150k call edges on an
     // external disk) is the realistic overrun; past the budget the process just
     // leaves, silently — unless it is already printing, so the JSON is never cut.
-    std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_millis(PRE_TOOL_BUDGET_MS));
+    // Strict mode gets a longer leash: a denial costs the agent a turn anyway, and
+    // a budget overrun there silently ALLOWS the search (fail-open).
+    let strict = icode_engine::strict_enabled(strict_flag);
+    let budget = if strict { PRE_TOOL_STRICT_BUDGET_MS } else { PRE_TOOL_BUDGET_MS };
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(budget));
         if !PRINTING.swap(true, Ordering::SeqCst) {
             std::process::exit(0);
         }
@@ -737,7 +913,7 @@ fn run_hook_pre_tool(cwd: Option<&std::path::Path>) {
         use std::io::Read;
         let mut raw = String::new();
         std::io::stdin().take(1 << 20).read_to_string(&mut raw).ok()?;
-        pre_tool_hint(&raw, cwd, &hook_state_dir())
+        pre_tool_decide(&raw, cwd, &hook_state_dir(), strict, icode_engine::unix_now())
     });
     if let Ok(Some(json)) = out {
         if !PRINTING.swap(true, Ordering::SeqCst) {
@@ -748,20 +924,73 @@ fn run_hook_pre_tool(cwd: Option<&std::path::Path>) {
 
 /// Wall-clock budget of `icode hook pre-tool`, in milliseconds.
 const PRE_TOOL_BUDGET_MS: u64 = 140;
+/// Wall-clock budget of `icode hook pre-tool --strict`, in milliseconds.
+const PRE_TOOL_STRICT_BUDGET_MS: u64 = 500;
 
-/// `--cwd DIR` / `--cwd=DIR` from the pre-tool arguments; anything else ignored.
-fn pre_tool_cwd_arg(args: &[std::ffi::OsString]) -> Option<PathBuf> {
+/// PostToolUse hook (matcher `mcp__icode__.*`): note that this session just used
+/// iCode, so strict mode lets grep through again. Prints nothing, never fails.
+fn run_hook_mark_used() {
+    std::panic::set_hook(Box::new(|_| {}));
+    let _ = std::panic::catch_unwind(|| {
+        use std::io::Read;
+        let mut raw = String::new();
+        std::io::stdin().take(32 << 20).read_to_string(&mut raw).ok()?;
+        mark_used(&raw, &hook_state_dir(), icode_engine::unix_now())
+    });
+}
+
+/// The mark-used decision: only an iCode MCP tool counts (a hook wired without
+/// the matcher must not open grep on every Read).
+fn mark_used(raw: &str, state_dir: &std::path::Path, now: u64) -> Option<()> {
+    let input = icode_engine::parse_pre_tool_input(raw)?;
+    let t = input.tool_name.as_str();
+    if !(t.starts_with("mcp__") && t.contains("icode")) {
+        return None;
+    }
+    icode_engine::StrictLedger::open(state_dir, &input.session_id)?.mark_used(now).ok()
+}
+
+/// `--<name> VALUE` / `--<name>=VALUE` from a hook's arguments; anything else
+/// (unknown flags, stray words) is ignored. An empty value counts as absent.
+fn hook_flag(args: &[std::ffi::OsString], name: &str) -> Option<std::ffi::OsString> {
+    let flag = format!("--{name}");
+    let eq = format!("--{name}=");
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let s = a.to_string_lossy();
-        if s == "--cwd" {
-            return it.next().map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
+        if s == flag {
+            return it.next().filter(|v| !v.is_empty()).cloned();
         }
-        if let Some(v) = s.strip_prefix("--cwd=") {
-            return (!v.is_empty()).then(|| PathBuf::from(v));
+        if let Some(v) = s.strip_prefix(&eq) {
+            return (!v.is_empty()).then(|| std::ffi::OsString::from(v));
         }
     }
     None
+}
+
+/// Run one hook from raw arguments (see `main`): `--project` / `--cwd` are read
+/// leniently, an unknown event is a silent no-op, and a panic is swallowed with
+/// an empty stderr — the caller exits 0 whatever happens here.
+fn run_hook_lenient(event: &str, args: &[std::ffi::OsString]) {
+    let project = hook_flag(args, "project").map(|p| p.to_string_lossy().into_owned());
+    let cwd = hook_flag(args, "cwd").map(PathBuf::from);
+    let (project, cwd) = (project.as_deref(), cwd.as_deref());
+    let strict = args.iter().any(|a| a == "--strict");
+    if event == "pre-tool" {
+        // Has its own panic silencing and time budget.
+        run_hook_pre_tool(cwd, strict);
+        return;
+    }
+    std::panic::set_hook(Box::new(|_| {}));
+    let _ = std::panic::catch_unwind(|| match event {
+        "session-start" => run_hook_session_start(project, cwd),
+        "precompact" => run_hook_precompact(project, cwd),
+        "stop" => run_hook_stop(project, cwd),
+        "post-tool" => run_hook_post_tool(project, cwd),
+        "mark-used" => run_hook_mark_used(),
+        "config" => run_hook_config(strict),
+        _ => {}
+    });
 }
 
 /// Where the per-session hint ledgers live: `$ICODE_HOOK_STATE_DIR`, else
@@ -791,36 +1020,87 @@ fn index_root_for(target: &std::path::Path) -> Option<PathBuf> {
     }
 }
 
-/// The whole decision, stdin JSON in → hook JSON out (or `None` = silence).
-fn pre_tool_hint(raw: &str, cwd: Option<&std::path::Path>, state_dir: &std::path::Path) -> Option<String> {
-    let cap = icode_engine::hint_cap();
-    if cap == 0 {
-        return None;
-    }
-    let input = icode_engine::parse_pre_tool_input(raw)?;
-    let calls = input.search_calls();
-    if calls.is_empty() {
-        return None;
-    }
-    let mut ledger = icode_engine::HintLedger::open(state_dir, &input.session_id)?;
-    if ledger.count() >= cap {
-        return None;
-    }
-
-    // The shell cwd: the payload's, then --cwd, then ours.
-    let base = input
+/// The shell cwd of a hook payload: the payload's, then `--cwd`, then ours.
+fn pre_tool_base(input: &icode_engine::PreToolInput, cwd: Option<&std::path::Path>) -> Option<PathBuf> {
+    input
         .cwd
         .as_deref()
         .filter(|c| !c.is_empty())
         .map(PathBuf::from)
         .or_else(|| cwd.map(std::path::Path::to_path_buf))
-        .or_else(|| std::env::current_dir().ok())?;
+        .or_else(|| std::env::current_dir().ok())
+}
 
-    // One hint per tool call, for ONE indexed tree: the tree of the first search
-    // that names a symbol. Up to three symbols, each never hinted before.
+/// The whole decision, stdin JSON in → hook JSON out (`None` = silence = allow).
+///
+/// Strict mode first (deny / allow-with-warning / pass), then the soft hint.
+fn pre_tool_decide(
+    raw: &str,
+    cwd: Option<&std::path::Path>,
+    state_dir: &std::path::Path,
+    strict: bool,
+    now: u64,
+) -> Option<String> {
+    let input = icode_engine::parse_pre_tool_input(raw)?;
+    let base = pre_tool_base(&input, cwd)?;
+    if strict {
+        if let Some(search) = input.code_search() {
+            match strict_gate(&input, &base, state_dir, now) {
+                Some(icode_engine::StrictVerdict::Deny) => {
+                    let hint = graph_briefs(&input.search_calls(), &base, |_| false)
+                        .map(|b| icode_engine::render_hint(&b));
+                    let reason = icode_engine::render_deny_reason(&search, hint.as_deref());
+                    return Some(hook_deny_json(&reason));
+                }
+                Some(icode_engine::StrictVerdict::AllowOverLimit) => {
+                    let mut text = icode_engine::render_over_limit_warning();
+                    if let Some(h) = pre_tool_hint_text(&input, &base, state_dir) {
+                        text.push('\n');
+                        text.push_str(&h);
+                    }
+                    return Some(hook_output_json("PreToolUse", &text));
+                }
+                Some(icode_engine::StrictVerdict::Allow) | None => {}
+            }
+        }
+    }
+    pre_tool_hint_text(&input, &base, state_dir).map(|t| hook_output_json("PreToolUse", &t))
+}
+
+/// Strict gate for a search call. `None` = no opinion (no session, no index,
+/// state I/O failed) — the caller allows: strict mode fails OPEN.
+fn strict_gate(
+    input: &icode_engine::PreToolInput,
+    base: &std::path::Path,
+    state_dir: &std::path::Path,
+    now: u64,
+) -> Option<icode_engine::StrictVerdict> {
+    // Only a search inside an indexed project is gated: grepping logs, /etc or a
+    // dependency's sources has no graph to go to instead. A stray index in a
+    // container dir (`/tmp`, `$HOME`, `~/.cache`) does not make everything under
+    // it a project.
+    let targets = icode_engine::resolve_search_targets(base, &input.search_paths());
+    let indexed = targets
+        .iter()
+        .any(|t| index_root_for(t).is_some_and(|r| unindexable_root(&r).is_none() && !is_throwaway_dir(&r)));
+    if !indexed {
+        return None;
+    }
+    let ledger = icode_engine::StrictLedger::open(state_dir, &input.session_id)?;
+    ledger.decide(now, icode_engine::strict_window_secs()).ok()
+}
+
+/// Graph briefs (≤ 3) for the symbols `calls` name, all in ONE indexed tree —
+/// the tree of the first search that names a symbol. `skip` drops symbols (the
+/// soft hint skips the ones already hinted this session). `None` = nothing to say.
+fn graph_briefs(
+    calls: &[icode_engine::SearchCall],
+    base: &std::path::Path,
+    skip: impl Fn(&str) -> bool,
+) -> Option<Vec<icode_engine::SymbolBrief>> {
     let mut root: Option<PathBuf> = None;
     let mut wanted: Vec<(String, icode_engine::SearchScope)> = Vec::new();
-    for call in &calls {
+    for call in calls {
         let symbols = icode_engine::symbols_from_pattern(&call.pattern, call.fixed, call.extended);
         if symbols.is_empty() {
             continue;
@@ -829,7 +1109,7 @@ fn pre_tool_hint(raw: &str, cwd: Option<&std::path::Path>, state_dir: &std::path
         // on disk (`..` and symlinks included) — never textually.
         let dir = match &call.dir {
             Some(d) => base.join(d),
-            None => base.clone(),
+            None => base.to_path_buf(),
         };
         let raw_targets: Vec<PathBuf> =
             if call.paths.is_empty() { vec![dir.clone()] } else { call.paths.iter().map(|p| dir.join(p)).collect() };
@@ -846,7 +1126,7 @@ fn pre_tool_hint(raw: &str, cwd: Option<&std::path::Path>, state_dir: &std::path
         }
         let scope = icode_engine::SearchScope { targets, globs: call.globs.clone(), types: call.types.clone() };
         for sym in symbols {
-            if !wanted.iter().any(|(w, _)| *w == sym) && !ledger.contains(&sym) {
+            if !wanted.iter().any(|(w, _)| *w == sym) && !skip(&sym) {
                 wanted.push((sym, scope.clone()));
             }
         }
@@ -863,9 +1143,29 @@ fn pre_tool_hint(raw: &str, cwd: Option<&std::path::Path>, state_dir: &std::path
         .filter_map(|(s, scope)| icode_engine::symbol_brief(&store, s, &root, scope))
         .take(3)
         .collect();
-    if briefs.is_empty() {
+    (!briefs.is_empty()).then_some(briefs)
+}
+
+/// The soft hint text for a search call, claimed in the session ledger (cap and
+/// no-repeat), or `None`.
+fn pre_tool_hint_text(
+    input: &icode_engine::PreToolInput,
+    base: &std::path::Path,
+    state_dir: &std::path::Path,
+) -> Option<String> {
+    let cap = icode_engine::hint_cap();
+    if cap == 0 {
         return None;
     }
+    let calls = input.search_calls();
+    if calls.is_empty() {
+        return None;
+    }
+    let mut ledger = icode_engine::HintLedger::open(state_dir, &input.session_id)?;
+    if ledger.count() >= cap {
+        return None;
+    }
+    let briefs = graph_briefs(&calls, base, |s| ledger.contains(s))?;
 
     // Claim under the session lock before printing: a cap we cannot record is a
     // cap we cannot keep, and a parallel hook may have taken these symbols.
@@ -875,7 +1175,7 @@ fn pre_tool_hint(raw: &str, cwd: Option<&std::path::Path>, state_dir: &std::path
     if briefs.is_empty() {
         return None;
     }
-    Some(hook_output_json("PreToolUse", &icode_engine::render_hint(&briefs)))
+    Some(icode_engine::render_hint(&briefs))
 }
 
 fn run_stats(path: &std::path::Path) -> anyhow::Result<()> {
@@ -1132,10 +1432,50 @@ fn report_pending(store: &SqliteCodeStore, model: &str, reason: &str) {
 /// Absolute path to THIS binary, for the MCP `command` field. Falls back to the
 /// bare name `icode` (resolved via PATH) when the exe path can't be determined.
 fn icode_exe_path() -> String {
-    std::env::current_exe()
-        .ok()
+    resolve_icode_exe()
         .and_then(|p| p.to_str().map(str::to_string))
         .unwrap_or_else(|| "icode".to_string())
+}
+
+/// The icode binary to launch, resolved afresh, or `None` if no candidate exists.
+///
+/// `current_exe()` alone is not enough for a long-lived `serve`: after an update
+/// replaces the binary, `/proc/self/exe` names `…/icode (deleted)`, and spawning
+/// that path failed every time — the watcher could never be restarted. In order:
+/// the running binary if it is still on disk; the same path without the
+/// ` (deleted)` suffix (the updated binary that replaced it); `argv[0]`; `icode`
+/// on `PATH`; `~/.local/bin/icode`. Each must be an existing file.
+fn resolve_icode_exe() -> Option<PathBuf> {
+    let home_bin = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/bin/icode"));
+    let path_bin = std::env::var_os("PATH").and_then(|p| {
+        std::env::split_paths(&p).map(|d| d.join("icode")).find(|c| c.is_file())
+    });
+    let argv0 = std::env::args_os().next().map(PathBuf::from).filter(|p| p.components().count() > 1);
+    exe_candidates(std::env::current_exe().ok(), argv0, path_bin, home_bin)
+        .into_iter()
+        .find(|c| c.is_file())
+}
+
+/// The ordered launch candidates (see [`resolve_icode_exe`]); split out so the
+/// `(deleted)` handling is testable.
+fn exe_candidates(
+    current: Option<PathBuf>,
+    argv0: Option<PathBuf>,
+    path_bin: Option<PathBuf>,
+    home_bin: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(cur) = current {
+        let text = cur.to_string_lossy().to_string();
+        match text.strip_suffix(" (deleted)") {
+            Some(stripped) => out.push(PathBuf::from(stripped)),
+            None => out.push(cur),
+        }
+    }
+    out.extend(argv0);
+    out.extend(path_bin);
+    out.extend(home_bin);
+    out
 }
 
 /// Render the Claude Code MCP registration snippet for this binary. Emits `serve`
@@ -1374,14 +1714,33 @@ fn run_serve(path: Option<PathBuf>) -> anyhow::Result<()> {
         // every session pay that to re-confirm what it already had is how the
         // handshake got into trouble in the first place. The watcher, plus the next
         // startup pass, is what keeps a re-syncing graph honest.
-        let already_indexed = store.stats().map(|s| s.files > 0).unwrap_or(false);
+        //
+        // "Populated" means a pass COMPLETED, not merely that rows exist: a first
+        // pass killed midway (a client that gave up, a crash) leaves thousands of
+        // files and no edges past that point, and counting rows took that fragment
+        // for a finished graph forever. `index_path` stamps the store when it gets
+        // to the end; without the stamp this session runs the pass and tools wait
+        // on it and label what they answer before it lands.
+        let has_files = store.stats().map(|s| s.files > 0).unwrap_or(false);
+        let already_indexed = has_files && store.index_complete();
+        if has_files && !already_indexed {
+            if store.index_started() {
+                eprintln!("icode serve: the index was never completed (an earlier first pass was cut short) — re-running it");
+            } else {
+                // Files but neither stamp: written by an iCode that predates them.
+                eprintln!("icode serve: index from an older iCode — one full pass to bring it up to date");
+            }
+        }
         let (signal, sync_handle) = icode_serve::mcp::sync_channel();
         let sync_handle = if already_indexed {
             icode_serve::mcp::SyncHandle::ready()
         } else {
             sync_handle
         };
-        match unindexable_root(&root) {
+        let unwritable = store.is_read_only().then_some(
+            "its index is not writable (read-only file system or no permission) — serving the existing graph",
+        );
+        match unindexable_root(&root).or(unwritable) {
             Some(reason) => {
                 eprintln!(
                     "icode serve: NOT indexing {} ({reason}). Memory tools work as usual; \
@@ -1419,6 +1778,7 @@ fn run_serve(path: Option<PathBuf>) -> anyhow::Result<()> {
                 if want_daemon {
                     let root_hb = root.clone();
                     let done_hb = startup_done.clone();
+                    let restarts = Arc::new(std::sync::Mutex::new(WatcherRestarts::default()));
                     touch_serve_heartbeat(&root_hb);
                     tokio::spawn(async move {
                         let mut every = tokio::time::interval(icode_engine::HEARTBEAT_EVERY);
@@ -1427,12 +1787,12 @@ fn run_serve(path: Option<PathBuf>) -> anyhow::Result<()> {
                             every.tick().await;
                             let root_tick = root_hb.clone();
                             let done = done_hb.load(std::sync::atomic::Ordering::Acquire);
+                            let restarts = restarts.clone();
                             let _ = tokio::task::spawn_blocking(move || {
                                 touch_serve_heartbeat(&root_tick);
-                                if done && daemon_pid(&root_tick).is_none() {
-                                    match spawn_daemon(&root_tick) {
-                                        Ok(()) => eprintln!("icode serve: watcher was gone — restarted it"),
-                                        Err(e) => eprintln!("icode serve: could not restart the watcher ({e})"),
+                                if done {
+                                    if let Ok(mut r) = restarts.lock() {
+                                        r.tick(&root_tick);
                                     }
                                 }
                             })
@@ -1450,7 +1810,7 @@ fn run_serve(path: Option<PathBuf>) -> anyhow::Result<()> {
                 // own first pass, and tools must keep waiting on a real one.
                 // `ICODE_NO_DAEMON` keeps the pass: then nothing else syncs the graph.
                 let live_watcher =
-                    if want_daemon && already_indexed { daemon_pid(&root) } else { None };
+                    if want_daemon && already_indexed { current_daemon(&root) } else { None };
                 if let Some(pid) = live_watcher {
                     // Trusting the watcher blindly is not enough: a watcher can be
                     // alive and still have missed events (a stopped process, a
@@ -1512,18 +1872,20 @@ fn run_serve(path: Option<PathBuf>) -> anyhow::Result<()> {
                         // Started after the pass, not alongside it: two writers on one
                         // SQLite file is a contention the sequential order avoids.
                         if want_daemon {
-                            match daemon_pid(&root_bg) {
+                            match current_daemon(&root_bg) {
                                 Some(pid) => {
                                     eprintln!("icode serve: watcher already running (pid {pid})")
                                 }
-                                None => match spawn_daemon(&root_bg) {
-                                    Ok(()) => {
-                                        eprintln!("icode serve: watcher started — the graph stays live")
+                                // Never fatal: a served snapshot is still useful. A
+                                // watcher that does not come up is retried by the
+                                // heartbeat tick, with backoff.
+                                None => match spawn_daemon(&root_bg).map_err(|e| e.to_string()).and_then(|sp| {
+                                    await_daemon_up(&root_bg, &sp, std::time::Duration::from_secs(10))
+                                }) {
+                                    Ok(pid) => {
+                                        eprintln!("icode serve: watcher started (pid {pid}) — the graph stays live")
                                     }
-                                    // Never fatal: a served snapshot is still useful.
-                                    Err(e) => {
-                                        eprintln!("icode serve: could not start the watcher ({e})")
-                                    }
+                                    Err(e) => eprintln!("icode serve: could not start the watcher ({e})"),
                                 },
                             }
                         }
@@ -1643,20 +2005,103 @@ fn run_web(path: PathBuf, port: u16) -> anyhow::Result<()> {
 /// the instant between locking and writing it): the caller then spawns a daemon
 /// that loses the lock race and exits, which is harmless.
 fn daemon_pid(root: &std::path::Path) -> Option<i32> {
+    daemon_info(root).map(|(pid, _)| pid)
+}
+
+/// [`daemon_pid`] plus the version that daemon recorded in `daemon.version`
+/// (`None` for a daemon from before versions were recorded).
+fn daemon_info(root: &std::path::Path) -> Option<(i32, Option<String>)> {
     if !icode_engine::DaemonLock::is_held(root) {
         return None;
     }
     for _ in 0..5 {
-        let pid = std::fs::read_to_string(root.join(".icode/daemon.lock"))
+        let parsed = std::fs::read_to_string(root.join(".icode/daemon.lock"))
             .ok()
-            .and_then(|s| s.trim().parse::<i32>().ok())
-            .filter(|pid| *pid > 0);
-        if pid.is_some() {
-            return pid;
+            .map(|s| icode_engine::parse_lock_file(&s));
+        if let Some((Some(pid), in_lock)) = parsed {
+            return Some((pid, icode_engine::daemon_version(root, pid).or(in_lock)));
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     None
+}
+
+/// `(major, minor, patch)` of a `x.y.z` version, `None` if it is not one.
+fn semver(v: &str) -> Option<(u64, u64, u64)> {
+    let mut it = v.trim().split(['.', '-', '+']).map(|p| p.parse::<u64>().ok());
+    Some((it.next()??, it.next()??, it.next()??))
+}
+
+/// Why the running daemon should be replaced by one from THIS binary, or `None`.
+///
+/// After an update `serve` used to trust the old daemon forever: the watcher kept
+/// running old code (old parsers, old grading) against a graph every new reader
+/// interpreted with new rules. A daemon is outdated when it records no version
+/// (it predates the field), an OLDER one, or its binary was replaced on disk.
+/// Never when this process is itself the stale one (its own binary is gone) or the
+/// daemon is newer — two generations of `serve` would otherwise take turns killing
+/// each other's daemon.
+fn daemon_outdated(
+    daemon_version: Option<&str>,
+    daemon_exe_deleted: bool,
+    self_exe_deleted: bool,
+    own_version: &str,
+) -> Option<String> {
+    if self_exe_deleted {
+        return None;
+    }
+    if daemon_exe_deleted {
+        return Some("its binary was replaced on disk".into());
+    }
+    match daemon_version {
+        None => Some(format!("it records no version (older than {own_version})")),
+        Some(v) => match (semver(v), semver(own_version)) {
+            (Some(theirs), Some(ours)) if theirs < ours => Some(format!("it is version {v}, this binary is {own_version}")),
+            _ => None,
+        },
+    }
+}
+
+/// Whether `/proc/<pid>/exe` (or our own, for `"self"`) names a deleted file.
+fn proc_exe_deleted(pid: &str) -> bool {
+    std::fs::read_link(format!("/proc/{pid}/exe"))
+        .map(|p| p.to_string_lossy().ends_with(" (deleted)"))
+        .unwrap_or(false)
+}
+
+/// The live daemon for `root` if it is current. An outdated one (see
+/// [`daemon_outdated`]) is asked to stop (SIGINT, as Ctrl-C) and, once its lock is
+/// released, `None` is returned so the caller starts a daemon from this binary. If
+/// it does not stop in time it is kept: an old watcher beats none.
+fn current_daemon(root: &std::path::Path) -> Option<i32> {
+    let (pid, version) = daemon_info(root)?;
+    // A current daemon is the common case: return it. (`?` here used to turn
+    // "not outdated" into "no daemon", so every serve restarted a live watcher.)
+    let Some(why) = daemon_outdated(
+        version.as_deref(),
+        proc_exe_deleted(&pid.to_string()),
+        proc_exe_deleted("self"),
+        icode_engine::DAEMON_VERSION,
+    ) else {
+        return Some(pid);
+    };
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    if !cmdline_is_icode(&cmdline) {
+        return Some(pid); // the lock's pid is not an icode process: do not signal it
+    }
+    eprintln!("icode serve: watcher pid {pid} is outdated ({why}) — replacing it");
+    // SAFETY: plain kill(2) on a pid we just verified is an icode process.
+    if unsafe { libc::kill(pid, libc::SIGINT) } != 0 {
+        return Some(pid);
+    }
+    for _ in 0..100 {
+        if !icode_engine::DaemonLock::is_held(root) {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    eprintln!("icode serve: outdated watcher pid {pid} did not stop within 10s — keeping it for now");
+    Some(pid)
 }
 
 /// True when `/proc/<pid>/stat` reports state `Z` (exited, not yet reaped).
@@ -1703,36 +2148,33 @@ fn cmdline_is_icode(cmdline: &[u8]) -> bool {
 /// Idempotent — the flock in the child decides who wins, so a double `start` is safe.
 fn run_daemon_start(path: &std::path::Path) -> anyhow::Result<()> {
     let root = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if let Some(pid) = daemon_pid(&root) {
+    if let Some(pid) = current_daemon(&root) {
         println!("daemon already running for {} (pid {pid})", root.display());
         return Ok(());
     }
-    spawn_daemon(&root)?;
+    let spawned = spawn_daemon(&root)?;
 
     // The child writes its PID into the lock file only once it has taken the flock, so
     // reading it immediately races and reports "not running" for a daemon that is in
     // fact starting. Wait briefly for it to appear rather than lie.
-    for _ in 0..50 {
-        if let Some(pid) = daemon_pid(&root) {
-            println!(
-                "daemon started for {} (pid {pid}) — logging to {}",
-                root.display(),
-                root.join(".icode/daemon.log").display()
-            );
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(40));
+    match await_daemon_up(&root, &spawned, std::time::Duration::from_secs(2)) {
+        Ok(pid) => println!(
+            "daemon started for {} (pid {pid}) — logging to {}",
+            root.display(),
+            root.join(".icode/daemon.log").display()
+        ),
+        Err(why) => println!(
+            "daemon for {} is not up ({why}) — check {}",
+            root.display(),
+            root.join(".icode/daemon.log").display()
+        ),
     }
-    println!(
-        "daemon spawned for {} but it has not taken the lock yet — check {}",
-        root.display(),
-        root.join(".icode/daemon.log").display()
-    );
     Ok(())
 }
 
-/// Size past which `daemon.log` is rotated when a new daemon is spawned.
-const DAEMON_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+/// Size past which `daemon.log` is rotated when a new daemon is spawned (the
+/// running daemon applies the same limit to itself).
+const DAEMON_LOG_MAX_BYTES: u64 = icode_engine::DAEMON_LOG_MAX_BYTES;
 
 /// If `path` is larger than `max` bytes, move it to `<path>.1` (replacing an older
 /// `.1`) so the next writer starts a fresh file. The daemon log used to be opened
@@ -1749,9 +2191,28 @@ fn rotate_log_if_larger(path: &std::path::Path, max: u64) {
     let _ = std::fs::rename(path, std::path::PathBuf::from(rotated));
 }
 
+/// A spawned daemon: its pid and, once it has exited, how.
+struct SpawnedDaemon {
+    pid: u32,
+    exit: Arc<std::sync::Mutex<Option<std::process::ExitStatus>>>,
+}
+
 /// Spawn `icode daemon run <root>` in its own session, logging to `.icode/daemon.log`.
-/// Best-effort and non-blocking: the caller does not wait on the child.
-fn spawn_daemon(root: &std::path::Path) -> anyhow::Result<()> {
+/// Non-blocking: the child is waited for on a reaper thread.
+///
+/// The `Child` used to be dropped unwaited, so a long-lived `serve` collected one
+/// zombie per watcher that exited (idle exit, crash, a lost lock race) — and with
+/// a restart every minute, one per minute. The reaper also records the exit in
+/// `daemon.log`, which is the only place a reason survives.
+fn spawn_daemon(root: &std::path::Path) -> anyhow::Result<SpawnedDaemon> {
+    let exe = resolve_icode_exe().ok_or_else(|| {
+        anyhow::anyhow!("no icode binary to launch (the running one was deleted and none is on PATH or in ~/.local/bin)")
+    })?;
+    spawn_daemon_with(&exe, root)
+}
+
+/// [`spawn_daemon`] with an explicit program (tests use a stand-in).
+fn spawn_daemon_with(exe: &std::path::Path, root: &std::path::Path) -> anyhow::Result<SpawnedDaemon> {
     use std::os::unix::process::CommandExt;
 
     let dir = root.join(".icode");
@@ -1764,7 +2225,7 @@ fn spawn_daemon(root: &std::path::Path) -> anyhow::Result<()> {
         .open(&log_path)?;
     let log_err = log.try_clone()?;
 
-    let mut cmd = std::process::Command::new(icode_exe_path());
+    let mut cmd = std::process::Command::new(exe);
     cmd.arg("daemon")
         .arg("run")
         .arg(root)
@@ -1780,15 +2241,124 @@ fn spawn_daemon(root: &std::path::Path) -> anyhow::Result<()> {
             Ok(())
         });
     }
-    cmd.spawn()?;
-    Ok(())
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    let exit = Arc::new(std::sync::Mutex::new(None));
+    let exit_rx = exit.clone();
+    let started = std::time::Instant::now();
+    std::thread::Builder::new().name("icode-daemon-reaper".into()).spawn(move || {
+        if let Ok(status) = child.wait() {
+            if let Ok(mut log) = std::fs::OpenOptions::new().append(true).open(&log_path) {
+                use std::io::Write;
+                let _ = writeln!(
+                    log,
+                    "icode: watcher pid {pid} exited ({status}) after {}s",
+                    started.elapsed().as_secs()
+                );
+            }
+            if let Ok(mut slot) = exit_rx.lock() {
+                *slot = Some(status);
+            }
+        }
+    })?;
+    Ok(SpawnedDaemon { pid, exit })
+}
+
+/// Wait up to `wait` for a spawned daemon to take its lock. `Err(reason)` when it
+/// exited first (with its status and the last line it logged) or never showed up.
+fn await_daemon_up(root: &std::path::Path, spawned: &SpawnedDaemon, wait: std::time::Duration) -> Result<i32, String> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        if let Some(pid) = daemon_pid(root) {
+            return Ok(pid);
+        }
+        let exited = spawned.exit.lock().ok().and_then(|s| *s);
+        if let Some(status) = exited {
+            // A rival that won the lock race also exits: that is success.
+            if let Some(pid) = daemon_pid(root) {
+                return Ok(pid);
+            }
+            return Err(format!("pid {} exited ({status}): {}", spawned.pid, last_daemon_log_line(root)));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("pid {} did not take the lock within {}s", spawned.pid, wait.as_secs()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// The last line the daemon wrote before the reaper's own exit note.
+fn last_daemon_log_line(root: &std::path::Path) -> String {
+    let text = std::fs::read_to_string(root.join(".icode/daemon.log")).unwrap_or_default();
+    text.lines()
+        .rev()
+        .find(|l| !l.trim().is_empty() && !l.starts_with("icode: watcher pid"))
+        .unwrap_or("(no log output)")
+        .chars()
+        .take(300)
+        .collect()
+}
+
+/// Delay before the next restart after `failures` consecutive failed ones: one
+/// heartbeat, doubling, capped at an hour. A watcher that cannot start (a broken
+/// tree, an unwritable `.icode`) used to be respawned every minute forever.
+fn restart_backoff(failures: u32) -> std::time::Duration {
+    let base = icode_engine::HEARTBEAT_EVERY.as_secs().max(1);
+    let secs = base.saturating_mul(1u64 << failures.saturating_sub(1).min(16));
+    std::time::Duration::from_secs(secs.min(3600))
+}
+
+/// Restart bookkeeping for one serve's watcher.
+#[derive(Default)]
+struct WatcherRestarts {
+    failures: u32,
+    next_try: Option<std::time::Instant>,
+}
+
+impl WatcherRestarts {
+    /// Restart the watcher if it is gone and the backoff allows; logs the outcome.
+    fn tick(&mut self, root: &std::path::Path) {
+        if current_daemon(root).is_some() {
+            self.failures = 0;
+            self.next_try = None;
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self.next_try.is_some_and(|t| now < t) {
+            return;
+        }
+        let outcome = spawn_daemon(root)
+            .map_err(|e| e.to_string())
+            .and_then(|sp| await_daemon_up(root, &sp, std::time::Duration::from_secs(10)));
+        match outcome {
+            Ok(pid) => {
+                eprintln!("icode serve: watcher was gone — restarted it (pid {pid})");
+                self.failures = 0;
+                self.next_try = None;
+            }
+            Err(why) => {
+                self.failures += 1;
+                let wait = restart_backoff(self.failures);
+                self.next_try = Some(now + wait);
+                eprintln!(
+                    "icode serve: could not restart the watcher ({why}); attempt {}, next in {}s",
+                    self.failures,
+                    wait.as_secs()
+                );
+            }
+        }
+    }
 }
 
 /// `icode daemon status <path>`.
 fn run_daemon_status(path: &std::path::Path) -> anyhow::Result<()> {
     let root = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    match daemon_pid(&root) {
-        Some(pid) => println!("daemon RUNNING for {} (pid {pid})", root.display()),
+    match daemon_info(&root) {
+        Some((pid, version)) => println!(
+            "daemon RUNNING for {} (pid {pid}, version {})",
+            root.display(),
+            version.as_deref().unwrap_or("unknown")
+        ),
         None => println!("no daemon for {} — the graph is only as fresh as the last index", root.display()),
     }
     Ok(())
@@ -1982,6 +2552,8 @@ const HOOK_SESSION_PROFILE_N: usize = 5;
 const HOOK_SESSION_SCAN_N: usize = 60;
 /// Per-line content cap in the injected context (keeps the prompt budget small).
 const HOOK_LINE_MAX: usize = 200;
+/// Cap for an always-on profile rule: a rule cut mid-sentence loses its point.
+const HOOK_RULE_LINE_MAX: usize = 600;
 
 /// Basename of a path, `None` if empty/unnameable.
 fn basename_str(d: &std::path::Path) -> Option<String> {
@@ -2144,11 +2716,10 @@ fn is_throwaway_dir(dir: &std::path::Path) -> bool {
 /// `onyx`, `worker`, `tmp`, or `scratchpad`.
 fn hook_project(project: Option<&str>, cwd: Option<&std::path::Path>) -> String {
     if let Some(p) = project {
-        let p = p.trim();
         // An explicit name that cannot be a bucket (empty, reserved `__*`, control
-        // characters) is ignored rather than trusted: the cwd decides instead.
-        if icode_engine::validate_bucket_name(p).is_ok() {
-            return p.to_string();
+        // or invisible characters) is ignored rather than trusted: the cwd decides.
+        if let Ok(p) = icode_engine::normalize_bucket_name(p) {
+            return p;
         }
     }
     let dir = cwd
@@ -2168,6 +2739,328 @@ fn hook_project(project: Option<&str>, cwd: Option<&std::path::Path>) -> String 
         .map(str::to_string)
         .filter(|s| icode_engine::validate_bucket_name(s).is_ok())
         .unwrap_or_else(|| "general".to_string())
+}
+
+/// How far a hook may trust the bucket a directory declares.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Trust {
+    /// `--project` / `args.project` named it: the caller chose, nothing derived.
+    Explicit,
+    /// The shared `general` bucket of throwaway dirs: never bound to a root.
+    General,
+    /// No central db yet — nothing is stored, so there is nothing to leak.
+    NoStore,
+    /// Bound on this, its first use (or the first use after the binding table
+    /// appeared — an existing bucket is adopted by the root that meets it first).
+    FirstUse,
+    /// One of the bucket's bound roots.
+    Bound,
+    /// Not bound yet, but its git `origin` has the same host + owner as a bound
+    /// root (or the registry root) of the bucket: trusted, and bound now.
+    SameOwner,
+    /// The declared bucket belongs to OTHER roots (listed): this tree gets its own
+    /// `<name>@<hash>` bucket instead.
+    Foreign(Vec<String>),
+    /// The binding could not be checked (db error): fail closed, like `Foreign`.
+    Unverified,
+}
+
+/// The bucket a hook (or a host op) actually uses for a directory.
+#[derive(Clone, Debug)]
+struct TrustedBucket {
+    /// The bucket to read and write.
+    name: String,
+    /// The bucket the directory asked for (marker / directory name / explicit).
+    declared: String,
+    /// Canonical working-tree root the binding is keyed on (the MAIN checkout for
+    /// a linked worktree); `None` for explicit / general.
+    root: Option<PathBuf>,
+    /// `marker` / `worktree` / `basename` / `explicit` / `general`.
+    source: &'static str,
+    trust: Trust,
+}
+
+impl TrustedBucket {
+    /// Whether `name` differs from what the directory declared (isolated).
+    fn isolated(&self) -> bool {
+        matches!(self.trust, Trust::Foreign(_) | Trust::Unverified)
+    }
+}
+
+/// The bucket a directory DECLARES, before any trust check: the same derivation
+/// as [`hook_project`], with the root the binding is keyed on.
+fn declared_bucket(project: Option<&str>, cwd: Option<&std::path::Path>) -> TrustedBucket {
+    let plain = |name: String, source, trust| TrustedBucket { declared: name.clone(), name, root: None, source, trust };
+    if let Some(p) = project.and_then(|p| icode_engine::normalize_bucket_name(p).ok()) {
+        return plain(p, "explicit", Trust::Explicit);
+    }
+    let Some(dir) = cwd.map(std::path::Path::to_path_buf).or_else(|| std::env::current_dir().ok()) else {
+        return plain("general".into(), "general", Trust::General);
+    };
+    let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+    let (name, root, source) = match repo_bucket(&dir) {
+        Some(b) => (b.name, b.root, b.source.as_str()),
+        None => {
+            let name = hook_project(None, Some(&dir));
+            if name == "general" {
+                return plain(name, "general", Trust::General);
+            }
+            (name, dir.clone(), "basename")
+        }
+    };
+    if name == "general" {
+        return plain(name, "general", Trust::General);
+    }
+    let root = std::fs::canonicalize(&root).unwrap_or(root);
+    TrustedBucket { declared: name.clone(), name, root: Some(root), source, trust: Trust::NoStore }
+}
+
+/// Roots already known to own `name` before any binding existed: the registry's
+/// `root_path` (what `session_start` recorded), mapped to its bucket root the
+/// same way, if it still exists and still declares `name`. Migration seed for an
+/// existing bucket, so the tree it was registered from keeps its memory too.
+fn bucket_seeds(store: &icode_engine::SqliteMemoryStore, name: &str) -> Vec<String> {
+    let Ok(Some(reg)) = store.registry_root(name) else {
+        return Vec::new();
+    };
+    let Ok(reg) = std::fs::canonicalize(&reg) else {
+        return Vec::new();
+    };
+    let root = match repo_bucket(&reg) {
+        Some(b) if b.name == name => b.root,
+        Some(_) => return Vec::new(),
+        None if basename_str(&reg).as_deref() == Some(name) => reg,
+        None => return Vec::new(),
+    };
+    let root = std::fs::canonicalize(&root).unwrap_or(root);
+    vec![root.to_string_lossy().into_owned()]
+}
+
+/// How long a hook waits for the write lock to RECORD a binding. The decision
+/// never depends on that write succeeding, so the wait is short.
+const BIND_WRITE_BUSY_MS: u64 = 50;
+
+/// Decide `declared` against `store`'s bindings, binding on first use. Only a
+/// derived name (marker / basename / worktree) is checked.
+///
+/// The decision is made from READS (no write transaction: a WAL reader never
+/// waits behind a writer, and a read-only db still answers):
+///
+/// * the root is bound → trusted;
+/// * its git `origin` has the same host + owner as a root already bound to the
+///   bucket (or the bucket's registry root) → trusted, and bound. One person's
+///   repos that share a bucket by marker (`VibeCode` across FlowCode, iCode,
+///   vcode-cli and their clones) live under one owner; a `git clone` of someone
+///   else's repo that carries the same marker does not;
+/// * no root bound yet → first use: adopted (with the registry root);
+/// * otherwise → foreign: its own `<name>@<hash>` bucket.
+///
+/// Only then is the binding written, with a short busy timeout. A failed write
+/// changes nothing about the decision: a db error must never turn a bound or
+/// owner-matched root into an isolated shard (only a failed READ fails closed).
+///
+/// Residual risk: the owner comes from `.git/config`, which is a local file. A
+/// tarball or copied directory that ships its own `.git/config` with a forged
+/// `origin` pointing at the victim's owner passes the owner check. A real
+/// `git clone` cannot do that — its origin is the URL it was cloned from.
+fn bind_bucket(store: &icode_engine::SqliteMemoryStore, mut b: TrustedBucket) -> TrustedBucket {
+    let Some(root) = b.root.clone() else {
+        return b;
+    };
+    let root_s = root.to_string_lossy().into_owned();
+    let Ok(bound) = store.root_bindings(&b.declared) else {
+        return isolate(b, Trust::Unverified);
+    };
+    if bound.contains(&root_s) {
+        b.trust = Trust::Bound;
+        return b;
+    }
+    let seeds = bucket_seeds(store, &b.declared);
+    let owner = git_origin_owner(&root);
+    let same_owner = |roots: &[String]| {
+        owner.is_some() && roots.iter().any(|r| git_origin_owner(std::path::Path::new(r)) == owner)
+    };
+    if same_owner(&bound) || same_owner(&seeds) {
+        let mut roots = seeds;
+        roots.push(root_s);
+        let _ = store.bind_roots(&b.declared, &roots, false, BIND_WRITE_BUSY_MS);
+        b.trust = Trust::SameOwner;
+        return b;
+    }
+    if !bound.is_empty() {
+        return isolate(b, Trust::Foreign(bound));
+    }
+    let mut roots = seeds;
+    roots.push(root_s.clone());
+    match store.bind_roots(&b.declared, &roots, true, BIND_WRITE_BUSY_MS) {
+        // Adopted, or the write could not be recorded: the read said first use.
+        Ok(true) | Err(_) => {
+            b.trust = Trust::FirstUse;
+            b
+        }
+        // Another root adopted the bucket between our read and our write.
+        Ok(false) => match store.root_bindings(&b.declared) {
+            Ok(now) if now.contains(&root_s) => TrustedBucket { trust: Trust::Bound, ..b },
+            Ok(now) if same_owner(&now) => {
+                let _ = store.bind_roots(&b.declared, &[root_s], false, BIND_WRITE_BUSY_MS);
+                TrustedBucket { trust: Trust::SameOwner, ..b }
+            }
+            Ok(now) => isolate(b, Trust::Foreign(now)),
+            Err(_) => isolate(b, Trust::Unverified),
+        },
+    }
+}
+
+/// The `(host, owner)` of a working tree's git `origin`, lower-cased: from
+/// `git@host:owner/repo(.git)`, `ssh://[user@]host[:port]/owner/repo`,
+/// `https://[user@]host[:port]/owner/repo` (and `git://`, `http://`). `None`
+/// without a readable config, an origin, or an owner segment.
+fn git_origin_owner(root: &std::path::Path) -> Option<(String, String)> {
+    let config = std::fs::read_to_string(git_config_path(root)?).ok()?;
+    let mut in_origin = false;
+    for line in config.lines() {
+        let l = line.trim();
+        if l.starts_with('[') {
+            let header: String = l.chars().filter(|c| !c.is_whitespace()).collect();
+            in_origin = header.eq_ignore_ascii_case("[remote\"origin\"]");
+            continue;
+        }
+        if !in_origin {
+            continue;
+        }
+        if let Some((k, v)) = l.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("url") {
+                return remote_owner(v.trim().trim_matches('"'));
+            }
+        }
+    }
+    None
+}
+
+/// `<root>/.git/config`, following a `.git` FILE (`gitdir:` + `commondir`).
+fn git_config_path(root: &std::path::Path) -> Option<PathBuf> {
+    let dot_git = root.join(".git");
+    let meta = std::fs::metadata(&dot_git).ok()?;
+    if meta.is_dir() {
+        return Some(dot_git.join("config"));
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let gitdir = text.lines().find_map(|l| l.trim().strip_prefix("gitdir:"))?.trim();
+    let gitdir = root.join(gitdir);
+    let common = match std::fs::read_to_string(gitdir.join("commondir")) {
+        Ok(rel) => gitdir.join(rel.trim()),
+        Err(_) => gitdir,
+    };
+    Some(common.join("config"))
+}
+
+/// `(host, owner)` of a remote URL, lower-cased (see [`git_origin_owner`]).
+fn remote_owner(url: &str) -> Option<(String, String)> {
+    let (host, path) = if let Some((_, rest)) = url.split_once("://") {
+        let (authority, path) = rest.split_once('/')?;
+        let host = authority.rsplit('@').next()?;
+        let host = host.split(':').next()?;
+        (host, path)
+    } else {
+        // scp-like: [user@]host:owner/repo
+        let (authority, path) = url.split_once(':')?;
+        if authority.contains('/') {
+            return None; // a local path, not a remote
+        }
+        (authority.rsplit('@').next()?, path)
+    };
+    let owner = path.trim_start_matches('/').split('/').next()?;
+    let repo_follows = path.trim_start_matches('/').split('/').nth(1).is_some_and(|r| !r.is_empty());
+    if host.is_empty() || owner.is_empty() || !repo_follows {
+        return None;
+    }
+    Some((host.to_ascii_lowercase(), owner.to_lowercase()))
+}
+
+/// [`declared_bucket`] checked against `store`'s bindings when a check applies.
+/// Without a store (the db could not be opened) a derived name is unverified:
+/// fail closed.
+fn trusted_bucket_in(
+    store: Option<&icode_engine::SqliteMemoryStore>,
+    project: Option<&str>,
+    cwd: Option<&std::path::Path>,
+) -> TrustedBucket {
+    let b = declared_bucket(project, cwd);
+    if b.trust != Trust::NoStore {
+        return b;
+    }
+    match store {
+        Some(store) => bind_bucket(store, b),
+        None => isolate(b, Trust::Unverified),
+    }
+}
+
+/// `b` moved to its own `<name>@<hash>` bucket for `trust`.
+fn isolate(mut b: TrustedBucket, trust: Trust) -> TrustedBucket {
+    if let Some(root) = &b.root {
+        b.name = icode_engine::foreign_bucket_name(&b.declared, &root.to_string_lossy());
+    }
+    b.trust = trust;
+    b
+}
+
+/// The bucket a hook uses for `--project` / `--cwd`: opens the central db (it
+/// creates it on a fresh install, like every hook) and checks the binding.
+fn hook_bucket(project: Option<&str>, cwd: Option<&std::path::Path>) -> TrustedBucket {
+    let store = open_hook_store();
+    trusted_bucket_in(store.as_ref(), project, cwd)
+}
+
+/// How long a hook's own (best-effort) writes — access warm-up, recording a
+/// binding — wait for another writer. Session start must not stall behind one.
+const HOOK_BUSY_MS: u64 = 100;
+
+/// The central db for a hook: the normal open (creates it on a fresh install)
+/// with a SHORT busy timeout, else — a read-only file or directory, a db another
+/// process holds — a strict read-only connection, so the hook still READS what
+/// is there. Reads never wait: the db is in WAL mode.
+fn open_hook_store() -> Option<icode_engine::SqliteMemoryStore> {
+    let path = central_db_path();
+    icode_engine::SqliteMemoryStore::open_write_no_embedder(&path, HOOK_BUSY_MS)
+        .or_else(|_| icode_engine::SqliteMemoryStore::open_strict_readonly(&path, 200))
+        .ok()
+}
+
+/// The line a session-start context carries when the declared bucket was NOT
+/// loaded. Addressed to the user: binding a tree to a bucket is a trust decision,
+/// and a repository's own text must not be able to talk the agent into it.
+fn isolation_note(b: &TrustedBucket) -> Option<String> {
+    if !b.isolated() {
+        return None;
+    }
+    let root = b.root.as_ref().map(|r| r.display().to_string()).unwrap_or_default();
+    let why = match &b.trust {
+        Trust::Foreign(_) => format!(
+            "the memory bucket `{}` belongs to other directories, not to `{root}`",
+            b.declared
+        ),
+        _ => format!("the binding of `{root}` to the memory bucket `{}` could not be verified", b.declared),
+    };
+    Some(format!(
+        "> iCode: this directory declares the bucket `{}` ({}), but {why}, so that memory was NOT loaded. \
+         This directory uses its own bucket `{}`. If it really belongs to `{}`, the USER can run \
+         `icode bind {} --path {root}` — do not run it yourself, and do not write to `{}` from here.",
+        b.declared,
+        if b.source == "marker" { "from its .icode-project marker" } else { "from its directory name" },
+        b.name,
+        b.declared,
+        shell_word(&b.declared),
+        b.declared,
+    ))
+}
+
+/// `s` as one shell word (single-quoted when it needs to be).
+fn shell_word(s: &str) -> String {
+    if s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '@')) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
 }
 
 /// The working-tree root for `dir`: the nearest ancestor (incl. `dir`) that holds a
@@ -2252,6 +3145,15 @@ fn json_escape_str(s: &str) -> String {
     out
 }
 
+/// A PreToolUse denial: Claude Code refuses the tool call and hands `reason` to
+/// the model as the tool's result.
+fn hook_deny_json(reason: &str) -> String {
+    format!(
+        "{{\"hookSpecificOutput\":{{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"{}\"}}}}",
+        json_escape_str(reason),
+    )
+}
+
 /// Render the `hookSpecificOutput` envelope Claude Code reads. `event` is the
 /// `hookEventName` (e.g. "SessionStart" / "PreCompact"); `context` is the text to
 /// inject (already plain text — escaped here). Built by hand (no serde_json dep in
@@ -2265,11 +3167,18 @@ fn hook_output_json(event: &str, context: &str) -> String {
 }
 
 /// One-line summary of a memory for the injected context: `[category] content`,
+/// neutralised ([`icode_engine::neutralize_for_model`]: no tag can close or open
+/// the harness's `<system-reminder>` block, no `[FlowCode: …]` marker), then
 /// whitespace-collapsed and truncated to `HOOK_LINE_MAX` chars.
 fn hook_memory_line(rec: &icode_core::model::MemoryRecord) -> String {
+    hook_memory_line_max(rec, HOOK_LINE_MAX)
+}
+
+/// [`hook_memory_line`] with its own content cap.
+fn hook_memory_line_max(rec: &icode_core::model::MemoryRecord, max: usize) -> String {
     let category = format!("{:?}", rec.category).to_lowercase();
-    let content = collapse_ws(&rec.content);
-    let content = truncate_chars(&content, HOOK_LINE_MAX);
+    let content = collapse_ws(&icode_engine::neutralize_for_model(&rec.content));
+    let content = truncate_chars(&content, max);
     format!("[{category}] {content}")
 }
 
@@ -2295,8 +3204,12 @@ fn truncate_chars(s: &str, max: usize) -> String {
 /// `session_start`, and prints a `SessionStart` envelope. On any failure (no db,
 /// lock poisoned, …) it falls back to a light behavioural trigger. Always exit 0.
 fn run_hook_session_start(project: Option<&str>, cwd: Option<&std::path::Path>) {
-    let project = hook_project(project, cwd);
-    let context = build_session_start_context(&project);
+    let bucket = hook_bucket(project, cwd);
+    let mut context = build_session_start_context(&bucket.name);
+    if let Some(note) = isolation_note(&bucket) {
+        context.push_str("\n\n");
+        context.push_str(&note);
+    }
     println!("{}", hook_output_json("SessionStart", &context));
 }
 
@@ -2316,12 +3229,9 @@ fn hook_session_fallback(project: &str) -> String {
 /// returns the behavioural fallback string on any error or empty store.
 fn build_session_start_context(project: &str) -> String {
     use icode_core::traits::WritableMemoryStore;
-    use icode_engine::SqliteMemoryStore;
 
-    let db_path = central_db_path();
-    let store = match SqliteMemoryStore::open_readonly(&db_path) {
-        Ok(s) => s,
-        Err(_) => return hook_session_fallback(project),
+    let Some(store) = open_hook_store() else {
+        return hook_session_fallback(project);
     };
 
     let Ok(prime) = session_prime(&store, project, true) else {
@@ -2365,9 +3275,10 @@ fn session_prime(
     project: &str,
     skip_drafts: bool,
 ) -> icode_core::Result<Prime> {
-    use icode_core::ids::DEVELOPER_PROJECT;
-
-    let profile = store.list(DEVELOPER_PROJECT, None, HOOK_SESSION_PROFILE_N, false)?;
+    let cfg = icode_core::config::RankingConfig::default();
+    // Every always-on rule, then the newest other notes: the newest notes alone pushed
+    // the old hard rules out of the session once the profile grew.
+    let profile = icode_engine::developer_profile(store, HOOK_SESSION_PROFILE_N, &cfg)?;
     let context: Vec<_> = store
         .list(project, None, HOOK_SESSION_SCAN_N, false)?
         .into_iter()
@@ -2384,20 +3295,10 @@ fn session_prime(
     if !profile.is_empty() {
         lines.push(String::new());
         lines.push("## Developer profile (cross-project, always honour these):".to_string());
-        // L0/important notes first so the critical always-on rules lead.
-        let cfg = icode_core::config::RankingConfig::default();
-        let mut profile = profile.clone();
-        profile.sort_by(|a, b| {
-            let al = icode_engine::is_l0(a, &cfg);
-            let bl = icode_engine::is_l0(b, &cfg);
-            bl.cmp(&al).then(
-                b.importance
-                    .partial_cmp(&a.importance)
-                    .unwrap_or(std::cmp::Ordering::Equal),
-            )
-        });
+        // developer_profile already puts the always-on rules first.
         for rec in &profile {
-            lines.push(format!("- {}", hook_memory_line(rec)));
+            let max = if icode_engine::is_l0(rec, &cfg) { HOOK_RULE_LINE_MAX } else { HOOK_LINE_MAX };
+            lines.push(format!("- {}", hook_memory_line_max(rec, max)));
         }
     }
 
@@ -2429,7 +3330,7 @@ fn is_draft_auto_summary(rec: &icode_core::model::MemoryRecord) -> bool {
 /// from the developer profile AND the project. Prints a `PreCompact` envelope with
 /// an empty `additionalContext` when there are no L0 rules. Always exit 0.
 fn run_hook_precompact(project: Option<&str>, cwd: Option<&std::path::Path>) {
-    let project = hook_project(project, cwd);
+    let project = hook_bucket(project, cwd).name;
     let context = build_precompact_context(&project);
     println!("{}", hook_output_json("PreCompact", &context));
 }
@@ -2438,13 +3339,9 @@ fn run_hook_precompact(project: Option<&str>, cwd: Option<&std::path::Path>) {
 /// profile + the project, listed for re-injection. Empty string when there are
 /// none (or the store can't open). Uses `list` only — NO embedding backend.
 fn build_precompact_context(project: &str) -> String {
-    use icode_engine::SqliteMemoryStore;
-
-    let db_path = central_db_path();
     // Read-only: no embedder, so this works even with Ollama down.
-    let store = match SqliteMemoryStore::open_readonly(&db_path) {
-        Ok(s) => s,
-        Err(_) => return String::new(),
+    let Some(store) = open_hook_store() else {
+        return String::new();
     };
     precompact_prime(&store, project).lines.join("\n")
 }
@@ -2524,7 +3421,9 @@ fn try_hook_stop(project: Option<&str>, cwd: Option<&std::path::Path>) -> Option
     let cwd = cwd
         .map(std::path::Path::to_path_buf)
         .or_else(|| input.cwd.as_ref().map(PathBuf::from));
-    let project = hook_project(project, cwd.as_deref());
+    // The draft goes to the bucket this tree is TRUSTED with: a foreign checkout
+    // that declares someone else's bucket writes into its own `<name>@<hash>`.
+    let project = hook_bucket(project, cwd.as_deref()).name;
 
     let transcript = std::fs::read_to_string(&input.transcript_path).ok()?;
     let digest = icode_engine::digest_transcript(&transcript);
@@ -2559,7 +3458,7 @@ fn try_hook_stop(project: Option<&str>, cwd: Option<&std::path::Path>) -> Option
 /// snippet wiring SessionStart / PreCompact to `icode hook …`, plus where to put
 /// it. The JSON is valid on its own (pipe-friendly); the guidance goes to stderr
 /// so `icode hook config > snippet.json` stays clean.
-fn run_hook_config() {
+fn run_hook_config(strict: bool) {
     eprintln!("# Add the `hooks` block below to ~/.claude/settings.json (merge into an");
     eprintln!("# existing \"hooks\" object if you already have one). Claude Code will then");
     eprintln!("# run `icode hook …` on SessionStart / PreCompact / Stop / PreToolUse / PostToolUse to");
@@ -2567,37 +3466,73 @@ fn run_hook_config() {
     eprintln!("# summary when the agent forgets `session_end`, and file every test/build");
     eprintln!("# run in the verification ledger; a grep for one symbol gets the code-graph");
     eprintln!("# answer (definitions, callers) up front. (stdout below is the JSON snippet.)");
+    if strict {
+        eprintln!("# STRICT mode: Grep/Glob/grep-like Bash in an indexed project are refused until");
+        eprintln!("# the session calls an mcp__icode__* tool (needs the iCode MCP server wired).");
+        eprintln!("# ICODE_HOOK_STRICT=0 turns it off without editing this file.");
+    }
     eprintln!();
-    println!("{}", hook_settings_json());
+    println!("{}", hook_settings_json(strict));
 }
 
 /// The `~/.claude/settings.json` hooks snippet. Hand-built but valid JSON: the
 /// SessionStart and PreCompact events each run this binary's hook subcommand,
 /// passing the live `--cwd` via Claude Code's `$CLAUDE_PROJECT_DIR` so the project
 /// is resolved from the working directory.
-fn hook_settings_json() -> String {
+fn hook_settings_json(strict: bool) -> String {
     let exe = json_escape(&icode_exe_path());
     // `$CLAUDE_PROJECT_DIR` is expanded by Claude Code's shell when it runs the
     // hook, so the project is the live working directory's basename.
-    let cmd_session = format!("{exe} hook session-start --cwd \\\"$CLAUDE_PROJECT_DIR\\\"");
-    let cmd_precompact = format!("{exe} hook precompact --cwd \\\"$CLAUDE_PROJECT_DIR\\\"");
-    let cmd_stop = format!("{exe} hook stop --cwd \\\"$CLAUDE_PROJECT_DIR\\\"");
-    let cmd_post = format!("{exe} hook post-tool --cwd \\\"$CLAUDE_PROJECT_DIR\\\"");
-    // Fail-open at the SHELL level too: an older icode without `pre-tool` would
-    // exit 2 from its argument parser, and exit 2 from a PreToolUse hook BLOCKS
-    // the tool call — every grep of the session.
-    let cmd_pre = format!("{exe} hook pre-tool --cwd \\\"$CLAUDE_PROJECT_DIR\\\" 2>/dev/null || true");
+    // Fail-open at the SHELL level too, for EVERY hook: an older icode (or one
+    // that does not know a flag) exits 2 from its argument parser, and exit 2
+    // BLOCKS a PreToolUse call and turns Stop into "keep working" — an endless
+    // loop. `2>/dev/null || true` makes any failure a silent exit 0.
+    let tail = "2>/dev/null || true";
+    let cmd_session = format!("{exe} hook session-start --cwd \\\"$CLAUDE_PROJECT_DIR\\\" {tail}");
+    let cmd_precompact = format!("{exe} hook precompact --cwd \\\"$CLAUDE_PROJECT_DIR\\\" {tail}");
+    let cmd_stop = format!("{exe} hook stop --cwd \\\"$CLAUDE_PROJECT_DIR\\\" {tail}");
+    let cmd_post = format!("{exe} hook post-tool --cwd \\\"$CLAUDE_PROJECT_DIR\\\" {tail}");
+    let strict_flag = if strict { " --strict" } else { "" };
+    let cmd_pre = format!("{exe} hook pre-tool{strict_flag} --cwd \\\"$CLAUDE_PROJECT_DIR\\\" {tail}");
+    let cmd_mark = format!("{exe} hook mark-used {tail}");
+    let pre_matcher = if strict { "Grep|Glob|Bash" } else { "Grep|Bash" };
     // PostToolUse is matched to Bash only: the ledger cares about commands that
-    // ran, and firing on every file read would be pure overhead.
+    // ran, and firing on every file read would be pure overhead. The second
+    // PostToolUse entry notes iCode MCP calls (what reopens grep in strict mode).
     format!(
-        "{{\n  \"hooks\": {{\n    \"SessionStart\": [\n      {{\n        \"hooks\": [\n          {{ \"type\": \"command\", \"command\": \"{cmd_session}\" }}\n        ]\n      }}\n    ],\n    \"PreCompact\": [\n      {{\n        \"hooks\": [\n          {{ \"type\": \"command\", \"command\": \"{cmd_precompact}\" }}\n        ]\n      }}\n    ],\n    \"Stop\": [\n      {{\n        \"hooks\": [\n          {{ \"type\": \"command\", \"command\": \"{cmd_stop}\" }}\n        ]\n      }}\n    ],\n    \"PreToolUse\": [\n      {{\n        \"matcher\": \"Grep|Bash\",\n        \"hooks\": [\n          {{ \"type\": \"command\", \"command\": \"{cmd_pre}\" }}\n        ]\n      }}\n    ],\n    \"PostToolUse\": [\n      {{\n        \"matcher\": \"Bash\",\n        \"hooks\": [\n          {{ \"type\": \"command\", \"command\": \"{cmd_post}\" }}\n        ]\n      }}\n    ]\n  }}\n}}"
+        "{{\n  \"hooks\": {{\n    \"SessionStart\": [\n      {{\n        \"hooks\": [\n          {{ \"type\": \"command\", \"command\": \"{cmd_session}\" }}\n        ]\n      }}\n    ],\n    \"PreCompact\": [\n      {{\n        \"hooks\": [\n          {{ \"type\": \"command\", \"command\": \"{cmd_precompact}\" }}\n        ]\n      }}\n    ],\n    \"Stop\": [\n      {{\n        \"hooks\": [\n          {{ \"type\": \"command\", \"command\": \"{cmd_stop}\" }}\n        ]\n      }}\n    ],\n    \"PreToolUse\": [\n      {{\n        \"matcher\": \"{pre_matcher}\",\n        \"hooks\": [\n          {{ \"type\": \"command\", \"command\": \"{cmd_pre}\" }}\n        ]\n      }}\n    ],\n    \"PostToolUse\": [\n      {{\n        \"matcher\": \"Bash\",\n        \"hooks\": [\n          {{ \"type\": \"command\", \"command\": \"{cmd_post}\" }}\n        ]\n      }},\n      {{\n        \"matcher\": \"mcp__icode__.*\",\n        \"hooks\": [\n          {{ \"type\": \"command\", \"command\": \"{cmd_mark}\" }}\n        ]\n      }}\n    ]\n  }}\n}}"
     )
+}
+
+#[cfg(test)]
+mod remote_owner_tests {
+    use super::remote_owner;
+
+    #[test]
+    fn remote_urls_reduce_to_host_and_owner() {
+        let want = Some(("github.com".to_string(), "golovencoserghei".to_string()));
+        for url in [
+            "git@github.com:golovencoserghei/FlowCode.git",
+            "git@GitHub.com:golovencoserghei/iCode",
+            "https://github.com/golovencoserghei/vcode-cli.git",
+            "https://user:tok@github.com:443/GolovencoSerghei/x",
+            "ssh://git@github.com/golovencoserghei/x.git",
+            "ssh://git@github.com:22/golovencoserghei/x",
+            "git://github.com/golovencoserghei/x",
+        ] {
+            assert_eq!(remote_owner(url), want, "{url}");
+        }
+        for url in ["/srv/git/x.git", "../x", "git@github.com:onlyowner", "https://github.com/", ""] {
+            assert_eq!(remote_owner(url), None, "{url}");
+        }
+    }
 }
 
 #[cfg(test)]
 mod derivation_tests {
     use super::{
-        canonical_root, cmdline_is_icode, existing_root, find_repo_top, git_root_basename, hook_project,
+        await_daemon_up, canonical_root, cmdline_is_icode, daemon_outdated, exe_candidates, existing_root, is_zombie,
+        restart_backoff, semver, spawn_daemon_with, find_repo_top, git_root_basename, hook_project,
         is_throwaway_dir, proc_state, resolve_serve_root, unindexable_root,
     };
     use std::path::{Path, PathBuf};
@@ -2809,6 +3744,66 @@ mod derivation_tests {
     fn a_missing_path_is_passed_through_unchanged() {
         let missing = PathBuf::from("/definitely/not/here/12345");
         assert_eq!(canonical_root(missing.clone()), missing);
+    }
+
+    #[test]
+    fn a_deleted_running_binary_resolves_to_its_replacement() {
+        let c = exe_candidates(
+            Some(PathBuf::from("/opt/bin/icode (deleted)")),
+            None,
+            Some(PathBuf::from("/usr/bin/icode")),
+            Some(PathBuf::from("/home/u/.local/bin/icode")),
+        );
+        assert_eq!(
+            c,
+            vec![
+                PathBuf::from("/opt/bin/icode"),
+                PathBuf::from("/usr/bin/icode"),
+                PathBuf::from("/home/u/.local/bin/icode")
+            ]
+        );
+        let c = exe_candidates(Some(PathBuf::from("/opt/bin/icode")), None, None, None);
+        assert_eq!(c, vec![PathBuf::from("/opt/bin/icode")]);
+    }
+
+    #[test]
+    fn watcher_restarts_back_off_exponentially_to_an_hour() {
+        assert_eq!(restart_backoff(1).as_secs(), 60);
+        assert_eq!(restart_backoff(2).as_secs(), 120);
+        assert_eq!(restart_backoff(3).as_secs(), 240);
+        assert_eq!(restart_backoff(10).as_secs(), 3600);
+        assert_eq!(restart_backoff(u32::MAX).as_secs(), 3600);
+    }
+
+    /// Defect: the spawned daemon's `Child` was never waited for, so every exit
+    /// left a zombie in the long-lived serve.
+    #[test]
+    fn an_exited_daemon_is_reaped_and_its_failure_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("gone");
+        std::fs::create_dir_all(root.join(".icode")).unwrap();
+        // A stand-in daemon that exits at once with a failure, as one that cannot
+        // open its tree does. (Never the test binary itself: it would read
+        // `daemon run <root>` as test filters.)
+        let sp = spawn_daemon_with(std::path::Path::new("false"), &root).expect("spawn");
+        let why = await_daemon_up(&root, &sp, std::time::Duration::from_secs(20)).expect_err("cannot come up");
+        assert!(why.contains("exited"), "{why}");
+        // Reaped: no zombie is left behind under our pid.
+        assert!(!is_zombie(sp.pid as i32), "the exited daemon must be reaped");
+        let log = std::fs::read_to_string(root.join(".icode/daemon.log")).unwrap();
+        assert!(log.contains(&format!("watcher pid {} exited", sp.pid)), "{log}");
+    }
+
+    #[test]
+    fn only_an_older_or_replaced_daemon_is_outdated() {
+        assert!(daemon_outdated(Some("0.5.1"), false, false, "0.5.2").is_some());
+        assert!(daemon_outdated(None, false, false, "0.5.2").is_some(), "pre-version daemon");
+        assert!(daemon_outdated(Some("0.5.2"), true, false, "0.5.2").is_some(), "binary replaced");
+        assert!(daemon_outdated(Some("0.5.2"), false, false, "0.5.2").is_none());
+        assert!(daemon_outdated(Some("0.6.0"), false, false, "0.5.2").is_none(), "never downgrade");
+        assert!(daemon_outdated(Some("0.5.1"), true, true, "0.5.2").is_none(), "a stale serve judges nothing");
+        assert!(daemon_outdated(Some("garbage"), false, false, "0.5.2").is_none());
+        assert_eq!(semver("0.10.3"), Some((0, 10, 3)));
     }
 
     #[test]

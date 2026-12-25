@@ -192,3 +192,80 @@ fn an_index_graded_by_old_rules_is_regraded_without_a_reparse() {
     let c = edge(&callees(&store, "f"), "f", "round").clone();
     assert_eq!(c.certainty(), Certainty::Ambiguous, "{c:?}");
 }
+
+/// Rust `Self::m()` names the impl block's type exactly like `self.m()`. It used to
+/// be guessed as the literal `Self::m`, which matches no definition, so every such
+/// call fell back to the bare name and — with a homonym elsewhere — to "ambiguous".
+#[test]
+fn rust_self_path_calls_resolve_to_the_impl_type() {
+    let (_d, store) = indexed(&[(
+        "lib.rs",
+        r#"
+pub struct Foo;
+pub struct Bar;
+impl Foo {
+    fn build() -> Self { Foo }
+    pub fn make() -> Self { Self::build() }
+}
+impl Bar {
+    fn build() -> Self { Bar }
+}
+"#,
+    )]);
+    let out = callees(&store, "Foo::make");
+    let e = edge(&out, "make", "build");
+    assert_eq!(e.resolved_callee.as_deref(), Some("Foo::build"), "{e:?}");
+    assert!(e.confidence >= 0.9, "an exact Self:: call is not ambiguous: {e:?}");
+    let callers = store.get_callers("Foo::build", 10).unwrap();
+    assert!(callers.iter().any(|c| c.caller.ends_with("make")), "{callers:?}");
+    assert!(
+        !store.get_callers("Bar::build", 10).unwrap().iter().any(|c| c.caller.ends_with("make")),
+        "Self:: inside impl Foo is not a call to Bar::build"
+    );
+}
+
+/// An index written before `Self` was understood holds `Self::` calls with the
+/// guess already nulled; the version-triggered re-resolve rebuilds it, no re-parse.
+#[test]
+fn an_old_index_requalifies_self_calls_without_a_reparse() {
+    let (dir, store) = indexed(&[(
+        "lib.rs",
+        "pub struct Foo;\npub struct Bar;\nimpl Foo {\n    fn build() {}\n    pub fn make() { Self::build() }\n}\nimpl Bar {\n    fn build() {}\n}\n",
+    )]);
+    drop(store);
+    let db = dir.path().join(".icode/index.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "UPDATE calls SET resolved_callee = NULL, confidence = 0.3; DELETE FROM meta WHERE key = 'resolve_version';",
+    )
+    .unwrap();
+    drop(conn);
+    let store = SqliteCodeStore::open(dir.path()).unwrap();
+    let stats = index_path(Path::new(dir.path()), &store).unwrap();
+    assert_eq!(stats.files_indexed, 0, "nothing re-parsed");
+    let e = edge(&callees(&store, "Foo::make"), "make", "build").clone();
+    assert_eq!(e.resolved_callee.as_deref(), Some("Foo::build"), "{e:?}");
+    assert_eq!(e.certainty(), Certainty::Exact, "{e:?}");
+}
+
+/// `is_method` is recomputed, not only raised: `util.helper()` is method syntax while
+/// `lib/util` is not part of the project, and becomes module access (a free call)
+/// once that module is indexed — the next full pass must clear the stale mark.
+#[test]
+fn a_stale_method_mark_is_cleared_when_the_module_joins_the_project() {
+    let (dir, store) = indexed(&[
+        ("app.js", "import * as util from 'lib/util';\nfunction f() { return util.helper(); }\n"),
+        ("other.js", "function helper() { return 0; }\n"),
+    ]);
+    let e = edge(&callees(&store, "f"), "f", "helper").clone();
+    assert!(e.is_method, "external module: method syntax {e:?}");
+    assert!(store.get_callers("helper", 10).unwrap().is_empty());
+    fs::remove_file(dir.path().join("other.js")).unwrap();
+    fs::create_dir_all(dir.path().join("lib")).unwrap();
+    fs::write(dir.path().join("lib/util.js"), "export function helper() { return 1; }\n").unwrap();
+    index_path(dir.path(), &store).unwrap();
+    let e = edge(&callees(&store, "f"), "f", "helper").clone();
+    assert!(!e.is_method, "project module now: free call {e:?}");
+    let callers = store.get_callers("helper", 10).unwrap();
+    assert!(callers.iter().any(|c| c.caller == "f"), "{callers:?}");
+}

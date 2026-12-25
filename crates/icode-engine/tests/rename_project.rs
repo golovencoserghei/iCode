@@ -129,9 +129,13 @@ fn rename_rejects_bad_names() {
     let dir = tempfile::tempdir().unwrap();
     let (store, _) = open(&dir);
     add(&store, "a", "some fact");
-    for bad in ["", "has space", "a/b", "__reserved", "a"] {
+    for bad in ["", " padded ", "a/b", "__reserved", "a", "zero\u{200B}width", "<tag>"] {
         assert!(store.rename_project("a", bad, None, false, true).is_err(), "{bad:?}");
     }
+    // The same rule that creates buckets: a bucket with inner spaces (a directory
+    // named `My Project`) can be renamed, and renamed to.
+    store.rename_project("a", "has space", None, false, true).unwrap();
+    assert_eq!(store.list("has space", None, 10, true).unwrap().len(), 1);
 }
 
 #[test]

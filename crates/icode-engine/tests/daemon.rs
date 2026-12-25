@@ -456,3 +456,134 @@ fn a_project_inside_an_excluded_named_dir_stays_live() {
     assert!(reader.get_function("inBuild", None, true).unwrap().is_none(), "<root>/build/ stays excluded");
     fs::remove_dir_all(&root).unwrap(); // stops the daemon
 }
+
+/// Start a daemon on `root` in a thread; the receiver yields its result.
+fn spawn_daemon_thread(root: &std::path::Path) -> std::sync::mpsc::Receiver<bool> {
+    let store = SqliteCodeStore::open(root).expect("open store");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let watched = root.to_path_buf();
+    std::thread::spawn(move || {
+        let r = icode_engine::run_daemon(&watched, store);
+        let _ = tx.send(r.is_ok());
+    });
+    let lock = root.join(".icode/daemon.lock");
+    for _ in 0..100 {
+        if fs::read_to_string(&lock).map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    rx
+}
+
+/// Defect: after `rm -rf .icode` the daemon kept writing into the unlinked db
+/// (status RUNNING, graph never updated) and the next serve started a second
+/// "single" daemon on the fresh lock file. It must notice and exit.
+#[test]
+fn daemon_exits_when_its_index_dir_is_deleted() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = std::fs::canonicalize(dir.path()).expect("canon root");
+    fs::write(root.join("lib.rs"), V1).unwrap();
+    let rx = spawn_daemon_thread(&root);
+    fs::remove_dir_all(root.join(".icode")).unwrap();
+    let exited = rx.recv_timeout(std::time::Duration::from_secs(10));
+    assert_eq!(exited, Ok(true), "daemon must exit once its db and lock are gone");
+}
+
+/// Same, when another process swapped in a rebuilt db under the same name.
+#[test]
+fn daemon_exits_when_its_db_is_replaced() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = std::fs::canonicalize(dir.path()).expect("canon root");
+    fs::write(root.join("lib.rs"), V1).unwrap();
+    let rx = spawn_daemon_thread(&root);
+    let db = root.join(".icode/index.db");
+    let other = root.join(".icode/other.db");
+    fs::copy(&db, &other).unwrap();
+    fs::rename(&other, &db).unwrap();
+    let exited = rx.recv_timeout(std::time::Duration::from_secs(10));
+    assert_eq!(exited, Ok(true), "daemon must exit once its db file was replaced");
+}
+
+#[test]
+fn a_deleted_lock_file_makes_the_lock_stale() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = std::fs::canonicalize(dir.path()).expect("canon root");
+    let lock = DaemonLock::acquire(&root).unwrap();
+    assert!(!lock.is_stale());
+    fs::remove_file(root.join(".icode/daemon.lock")).unwrap();
+    assert!(lock.is_stale());
+}
+
+/// Defect: a change that met a locked db (a long VACUUM, a manual `icode index`)
+/// was written down as a PARSE error and dropped. It must be queued and land on
+/// the retry once the lock is gone. Holds the lock past the 5 s busy timeout.
+#[test]
+fn a_locked_db_queues_the_change_instead_of_recording_a_parse_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = std::fs::canonicalize(dir.path()).expect("canon root");
+    fs::write(root.join("lib.rs"), V1).unwrap();
+    let store = SqliteCodeStore::open(&root).expect("open store");
+    icode_engine::index_path(&root, &store).unwrap();
+    fs::write(root.join("lib.rs"), V2).unwrap();
+    let path = keyed(&root, "lib.rs");
+
+    let holder = rusqlite::Connection::open(root.join(".icode/index.db")).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE; INSERT INTO meta (key, value) VALUES ('hold', '1');").unwrap();
+    let mut retry = icode_engine::Retry::default();
+    icode_engine::process_batch(&root, &store, vec![path.clone()], &mut retry);
+    assert_eq!(retry.paths, vec![path], "the locked-out change is queued");
+    let parse_errors: i64 = holder.query_row("SELECT COUNT(*) FROM parse_errors", [], |r| r.get(0)).unwrap();
+    assert_eq!(parse_errors, 0, "contention is not a parse error");
+    holder.execute_batch("ROLLBACK").unwrap();
+
+    let paths = std::mem::take(&mut retry.paths);
+    icode_engine::process_batch(&root, &store, paths, &mut retry);
+    assert!(retry.paths.is_empty(), "the retry went through");
+    assert!(store.get_function("replaced_marker", None, false).unwrap().is_some(), "the change landed");
+    assert!(store.get_function("original_marker", None, false).unwrap().is_none());
+}
+
+/// A long-lived daemon rotates its own log by size (it holds the fd, so the
+/// rotate-at-spawn in `serve` never reached it), and only a descriptor that IS
+/// that log is redirected.
+#[test]
+fn a_running_daemon_rotates_its_own_log() {
+    use std::io::Write;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("daemon.log");
+    let f = fs::OpenOptions::new().create(true).append(true).open(&log).unwrap();
+    let fd = unsafe { libc::dup(f.as_raw_fd()) };
+    let other = fs::File::create(dir.path().join("other")).unwrap();
+    fs::write(&log, vec![b'x'; 2048]).unwrap();
+
+    assert!(!icode_engine::rotate_log_fds(&log, 4096, &[fd]), "small log is kept");
+    assert!(icode_engine::rotate_log_fds(&log, 1024, &[fd, other.as_raw_fd()]));
+    assert!(dir.path().join("daemon.log.1").exists());
+    let mut w = unsafe { fs::File::from_raw_fd(fd) };
+    w.write_all(b"after\n").unwrap();
+    assert_eq!(fs::read_to_string(&log).unwrap(), "after\n", "writes land in the fresh file");
+    assert_eq!(fs::metadata(dir.path().join("other")).unwrap().len(), 0);
+}
+
+/// `daemon.lock` stays a bare pid — what an older `serve` parses with
+/// `trim().parse::<i32>()` — and the version lives in `daemon.version`, tied to
+/// the pid that wrote it.
+#[test]
+fn the_lock_holds_only_the_pid_and_the_version_has_its_own_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = std::fs::canonicalize(dir.path()).expect("canon root");
+    let _guard = DaemonLock::acquire(&root).expect("acquire");
+    let lock = fs::read_to_string(root.join(".icode/daemon.lock")).unwrap();
+    let pid = std::process::id() as i32;
+    assert_eq!(lock.trim().parse::<i32>().ok(), Some(pid), "an old serve must read the pid: {lock:?}");
+    assert_eq!(
+        icode_engine::daemon_version(&root, pid).as_deref(),
+        Some(icode_engine::DAEMON_VERSION)
+    );
+    // A version file left by another daemon does not describe this one.
+    fs::write(root.join(".icode/daemon.version"), "999999 9.9.9\n").unwrap();
+    assert_eq!(icode_engine::daemon_version(&root, pid), None);
+}

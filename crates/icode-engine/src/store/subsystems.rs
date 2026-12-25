@@ -158,7 +158,7 @@ fn compute(conn: &Connection, scope: &str) -> Result<SubsystemMap> {
         let name = text(r, 0)?.unwrap_or("");
         let qn = text(r, 1)?.unwrap_or("");
         let id = funcs.len();
-        let free = !qn.contains(':') && !qn.contains('.');
+        let free = !super::qualified_is_method(qn);
         match by_qn.get_mut(qn) {
             Some(v) => v.push(id),
             None => {
