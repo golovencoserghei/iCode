@@ -21,6 +21,7 @@ pub mod parse;
 pub mod recall;
 pub mod search;
 pub mod store;
+pub mod strict;
 pub mod verdict;
 pub mod vault;
 pub mod verify;
@@ -48,6 +49,11 @@ pub use memory::{
 pub use pretool::{
     hint_cap, parse_grep_command, parse_pre_tool_input, render_hint, search_calls_in_command, shell_segments, symbol_brief,
     symbol_from_pattern, symbols_from_pattern, HintLedger, PreToolInput, SearchCall, SearchScope, Segment, SymbolBrief,
+};
+pub use strict::{
+    is_search_command, render_deny_reason, render_over_limit_warning, resolve_search_targets, search_query_from_pattern,
+    shell_searches, strict_enabled, strict_window_secs, suggested_call, unix_now, CodeSearch, ShellSearch, StrictLedger,
+    StrictVerdict, DEFAULT_STRICT_WINDOW_MIN, STRICT_DENY_LIMIT,
 };
 pub use recall::{code_to_memory, recall, why_this_exists};
 pub use search::{find_similar, hybrid_search, rrf_fuse, semantic_search, RRF_K};

@@ -9,6 +9,7 @@
 //!
 //! The grep is NEVER blocked (Graphify's hook forbids it; we do not): the hint is a
 //! shortcut, not a gate, and a wrong refusal costs far more than a redundant search.
+//! (The opt-in strict mode in [`crate::strict`] is the exception: it gates.)
 //!
 //! Everything here is deliberately conservative — **when in doubt, stay silent.**
 //! A hint for the wrong symbol, or a hint on every call, would teach the agent to
@@ -1132,7 +1133,7 @@ pub struct HintLedger {
     seen: Vec<String>,
 }
 
-fn safe_session(id: &str) -> Option<String> {
+pub(crate) fn safe_session(id: &str) -> Option<String> {
     let s: String = id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
@@ -1215,13 +1216,13 @@ impl HintLedger {
     }
 }
 
-/// Remove `*.hints` files older than `age`. Best-effort.
+/// Remove `*.hints` / `*.strict` session files older than `age`. Best-effort.
 pub fn sweep_old(dir: &Path, age: std::time::Duration) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let now = std::time::SystemTime::now();
     for e in rd.flatten() {
         let p = e.path();
-        if p.extension().and_then(|x| x.to_str()) != Some("hints") {
+        if !matches!(p.extension().and_then(|x| x.to_str()), Some("hints" | "strict")) {
             continue;
         }
         let old = e

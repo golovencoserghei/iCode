@@ -224,7 +224,7 @@ fn hostile_memory_cannot_break_out_of_the_harness_block() {
 #[test]
 fn every_hook_ignores_unknown_flags_and_exits_0() {
     let home = tempfile::tempdir().expect("tempdir");
-    for event in ["session-start", "precompact", "stop", "post-tool", "pre-tool", "config", "some-future-event"] {
+    for event in ["session-start", "precompact", "stop", "post-tool", "pre-tool", "mark-used", "config", "some-future-event"] {
         let out = Command::new(icode_bin())
             .args(["hook", event, "--project", "demo", "--future-flag", "x", "--cwd=/nonexistent", "stray"])
             .env("HOME", home.path())
@@ -248,7 +248,8 @@ fn hook_config_fails_open_for_every_hook() {
     let home = tempfile::tempdir().expect("tempdir");
     let (stdout, _) = run_hook(home.path(), &["config"]);
     let commands: Vec<&str> = stdout.lines().filter(|l| l.contains("\"command\"")).collect();
-    assert_eq!(commands.len(), 5, "{stdout}");
+    // SessionStart, PreCompact, Stop, PreToolUse, PostToolUse (Bash), PostToolUse (iCode MCP → mark-used).
+    assert_eq!(commands.len(), 6, "{stdout}");
     for c in commands {
         assert!(c.contains("2>/dev/null || true"), "every hook must fail open: {c}");
     }
