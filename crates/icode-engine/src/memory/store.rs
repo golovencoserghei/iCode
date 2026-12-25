@@ -994,10 +994,7 @@ fn passes_filters(
             return false;
         }
     }
-    if !include_resolved && rec.status != MemoryStatus::Active {
-        return false;
-    }
-    true
+    include_resolved || rec.status == MemoryStatus::Active
 }
 
 /// Reciprocal-Rank-Fusion over several best-first record lists, keyed by memory
