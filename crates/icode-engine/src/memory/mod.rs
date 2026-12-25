@@ -127,7 +127,7 @@ pub use ranking::{effective_score, is_l0, rank};
 pub use redact::{redact_secrets, Redaction};
 pub use sanitizer::{sanitize_fts5, sanitize_nl};
 pub use session::{
-    session_end, session_start, SessionEnd, SessionStart, DEFAULT_PROFILE_NOTES,
+    developer_profile, pick_profile, session_end, session_start, SessionEnd, SessionStart, DEFAULT_PROFILE_NOTES,
     DEFAULT_PROJECT_MEMORIES,
 };
 pub use stop_hook::{

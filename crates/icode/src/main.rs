@@ -2552,6 +2552,8 @@ const HOOK_SESSION_PROFILE_N: usize = 5;
 const HOOK_SESSION_SCAN_N: usize = 60;
 /// Per-line content cap in the injected context (keeps the prompt budget small).
 const HOOK_LINE_MAX: usize = 200;
+/// Cap for an always-on profile rule: a rule cut mid-sentence loses its point.
+const HOOK_RULE_LINE_MAX: usize = 600;
 
 /// Basename of a path, `None` if empty/unnameable.
 fn basename_str(d: &std::path::Path) -> Option<String> {
@@ -3169,9 +3171,14 @@ fn hook_output_json(event: &str, context: &str) -> String {
 /// the harness's `<system-reminder>` block, no `[FlowCode: …]` marker), then
 /// whitespace-collapsed and truncated to `HOOK_LINE_MAX` chars.
 fn hook_memory_line(rec: &icode_core::model::MemoryRecord) -> String {
+    hook_memory_line_max(rec, HOOK_LINE_MAX)
+}
+
+/// [`hook_memory_line`] with its own content cap.
+fn hook_memory_line_max(rec: &icode_core::model::MemoryRecord, max: usize) -> String {
     let category = format!("{:?}", rec.category).to_lowercase();
     let content = collapse_ws(&icode_engine::neutralize_for_model(&rec.content));
-    let content = truncate_chars(&content, HOOK_LINE_MAX);
+    let content = truncate_chars(&content, max);
     format!("[{category}] {content}")
 }
 
@@ -3268,9 +3275,10 @@ fn session_prime(
     project: &str,
     skip_drafts: bool,
 ) -> icode_core::Result<Prime> {
-    use icode_core::ids::DEVELOPER_PROJECT;
-
-    let profile = store.list(DEVELOPER_PROJECT, None, HOOK_SESSION_PROFILE_N, false)?;
+    let cfg = icode_core::config::RankingConfig::default();
+    // Every always-on rule, then the newest other notes: the newest notes alone pushed
+    // the old hard rules out of the session once the profile grew.
+    let profile = icode_engine::developer_profile(store, HOOK_SESSION_PROFILE_N, &cfg)?;
     let context: Vec<_> = store
         .list(project, None, HOOK_SESSION_SCAN_N, false)?
         .into_iter()
@@ -3287,20 +3295,10 @@ fn session_prime(
     if !profile.is_empty() {
         lines.push(String::new());
         lines.push("## Developer profile (cross-project, always honour these):".to_string());
-        // L0/important notes first so the critical always-on rules lead.
-        let cfg = icode_core::config::RankingConfig::default();
-        let mut profile = profile.clone();
-        profile.sort_by(|a, b| {
-            let al = icode_engine::is_l0(a, &cfg);
-            let bl = icode_engine::is_l0(b, &cfg);
-            bl.cmp(&al).then(
-                b.importance
-                    .partial_cmp(&a.importance)
-                    .unwrap_or(std::cmp::Ordering::Equal),
-            )
-        });
+        // developer_profile already puts the always-on rules first.
         for rec in &profile {
-            lines.push(format!("- {}", hook_memory_line(rec)));
+            let max = if icode_engine::is_l0(rec, &cfg) { HOOK_RULE_LINE_MAX } else { HOOK_LINE_MAX };
+            lines.push(format!("- {}", hook_memory_line_max(rec, max)));
         }
     }
 

@@ -11,10 +11,13 @@
 //!   * `session_end` persists the wrap-up (summary / decisions / completed / todos)
 //!     and AUTO-RESOLVES the open bug/todo memories each completed item closes.
 
+use icode_core::config::RankingConfig;
 use icode_core::error::Result;
 use icode_core::ids::DEVELOPER_PROJECT;
 use icode_core::model::{Category, MemoryRecord, NewMemory};
-use icode_core::traits::MemoryStore;
+use icode_core::traits::{MemoryStore, ReadableMemoryStore};
+
+use super::ranking::is_l0;
 
 /// Default number of recent project memories `session_start` returns.
 pub const DEFAULT_PROJECT_MEMORIES: usize = 8;
@@ -41,6 +44,9 @@ pub const AUTO_RESOLVE_MAX_DISTANCE: f32 = 0.6;
 /// under 2/60. Only the FIRST (best) bug/todo hit of each completed item is
 /// considered, and only if its score clears this threshold.
 pub const AUTO_RESOLVE_MIN_SCORE: f32 = 0.03;
+
+/// How many profile rows are scanned for the always-on rules (the whole profile in practice).
+pub const PROFILE_SCAN_N: usize = 500;
 
 /// How many candidates each completed item pulls when hunting bug/todo to resolve.
 const AUTO_RESOLVE_SEARCH_N: usize = 5;
@@ -71,8 +77,8 @@ pub struct SessionEnd {
 
 /// Load the developer profile + recent project context for a fresh session.
 ///
-/// * `developer_profile` = newest `n_profile` notes from the reserved
-///   `__developer__` project (cross-project, how this dev likes to work).
+/// * `developer_profile` = every always-on rule of the reserved `__developer__`
+///   project plus its `n_profile` newest other notes ([`developer_profile`]).
 /// * `project_context` = newest `n_project` active memories of `project`.
 ///
 /// Both lists are warmed up via `record_access` (best-effort) so the returned ids
@@ -83,12 +89,10 @@ pub fn session_start(
     n_project: usize,
     n_profile: usize,
 ) -> Result<SessionStart> {
-    // Developer profile: list the reserved project directly (search needs a query;
-    // session start has none, so "recent + important" via list-by-time is right).
     let developer_profile = if n_profile == 0 {
         Vec::new()
     } else {
-        store.list(DEVELOPER_PROJECT, None, n_profile, /* include_resolved = */ false)?
+        developer_profile(store, n_profile, &RankingConfig::default())?
     };
 
     // Project context: newest active memories. `list` already orders by
@@ -114,6 +118,29 @@ pub fn session_start(
         developer_profile,
         project_context,
     })
+}
+
+/// The developer profile a session is primed with: EVERY always-on rule ([`is_l0`]:
+/// importance 5, or an L0 tag at high importance), most important first, then the
+/// `n_recent` newest other notes. Only the newest notes used to be taken, so once
+/// the profile grew past a handful of notes the old hard rules ("commit messages
+/// in English", "never push to main") silently stopped reaching the agent.
+pub fn developer_profile<S: ReadableMemoryStore + ?Sized>(
+    store: &S,
+    n_recent: usize,
+    cfg: &RankingConfig,
+) -> Result<Vec<MemoryRecord>> {
+    let all = store.list(DEVELOPER_PROJECT, None, PROFILE_SCAN_N, /* include_resolved = */ false)?;
+    Ok(pick_profile(all, n_recent, cfg))
+}
+
+/// [`developer_profile`] over rows already listed newest first.
+pub fn pick_profile(all: Vec<MemoryRecord>, n_recent: usize, cfg: &RankingConfig) -> Vec<MemoryRecord> {
+    let (mut rules, rest): (Vec<_>, Vec<_>) = all.into_iter().partition(|r| is_l0(r, cfg));
+    // Stable: equal importance keeps the newest first.
+    rules.sort_by(|a, b| b.importance.partial_cmp(&a.importance).unwrap_or(std::cmp::Ordering::Equal));
+    rules.extend(rest.into_iter().take(n_recent));
+    rules
 }
 
 /// Persist a session wrap-up and auto-resolve the bug/todo it closes.
@@ -268,5 +295,61 @@ fn truncate(s: &str, max: usize) -> String {
         let mut out: String = s.chars().take(max).collect();
         out.push('…');
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use icode_core::ids::MemoryId;
+    use icode_core::model::MemoryStatus;
+
+    fn rec(n: u32, importance: f32, tags: &[&str]) -> MemoryRecord {
+        MemoryRecord {
+            id: MemoryId::from(format!("mem_{n}")),
+            project: DEVELOPER_PROJECT.into(),
+            content: format!("note {n}"),
+            category: Category::General,
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+            importance,
+            status: MemoryStatus::Active,
+            resolved_at: None,
+            resolve_reason: None,
+            session_id: None,
+            access_count: 0,
+            created_at: format!("2026-12-{:02}T00:00:00Z", 30 - n),
+            last_accessed_at: String::new(),
+            updated_at: None,
+        }
+    }
+
+    fn contents(v: &[MemoryRecord]) -> Vec<String> {
+        v.iter().map(|r| r.content.clone()).collect()
+    }
+
+    #[test]
+    fn old_hard_rules_survive_many_newer_notes() {
+        // Newest first: ten new ordinary notes, then an old importance-5 rule.
+        let mut all: Vec<_> = (0..10).map(|n| rec(n, 2.0, &[])).collect();
+        all.push(rec(20, 5.0, &[]));
+        let picked = pick_profile(all, 5, &RankingConfig::default());
+        assert_eq!(picked.len(), 6);
+        assert_eq!(picked[0].content, "note 20", "the old rule leads");
+        assert_eq!(contents(&picked[1..]), ["note 0", "note 1", "note 2", "note 3", "note 4"]);
+    }
+
+    #[test]
+    fn rules_are_ordered_by_importance_then_newest() {
+        let all = vec![rec(1, 4.0, &["critical"]), rec(2, 5.0, &[]), rec(3, 4.0, &[]), rec(4, 5.0, &[])];
+        let picked = pick_profile(all, 0, &RankingConfig::default());
+        // importance 4 without an L0 tag is not a rule; with n_recent=0 it is dropped.
+        assert_eq!(contents(&picked), ["note 2", "note 4", "note 1"]);
+    }
+
+    #[test]
+    fn small_profile_is_returned_whole() {
+        let all = vec![rec(1, 1.0, &[]), rec(2, 5.0, &[])];
+        let picked = pick_profile(all, 5, &RankingConfig::default());
+        assert_eq!(contents(&picked), ["note 2", "note 1"]);
     }
 }
